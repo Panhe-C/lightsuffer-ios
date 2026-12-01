@@ -220,7 +220,8 @@ public enum FilmPlanEvaluatorFloat32 {
                 }
             }
             for component in 0..<3 {
-                xyz[pixel * 3 + component] = totals[component] / plan.scanNormalization
+                xyz[pixel * 3 + component] = totals[component]
+                    / nonZeroDenominator(plan.scanNormalization)
             }
         }
         for index in 0..<xyz.count {
@@ -233,7 +234,7 @@ public enum FilmPlanEvaluatorFloat32 {
                 let corrected = Swift.min(
                     Swift.max(plan.colorReferenceSlope * y + plan.colorReferenceOffset, 0), 1
                 )
-                let scale = corrected / (y + 1e-10)
+                let scale = corrected / nonZeroDenominator(y + 1e-10)
                 for channel in 0..<3 {
                     xyz[pixel * 3 + channel] *= scale
                 }
@@ -326,7 +327,7 @@ public enum FilmPlanEvaluatorFloat32 {
         if value <= 0.0031308 {
             return 12.92 * value
         }
-        return 1.055 * pow(value, 1.0 / 2.4) - 0.055
+        return 1.055 * pow(Swift.max(value, 0), 1.0 / 2.4) - 0.055
     }
 
     /// The Mitchell-Netravali cubic kernel weight (B = C = 1/3).
@@ -488,15 +489,49 @@ public enum FilmPlanEvaluatorFloat32 {
 
     // MARK: - The CAM16 colour appearance model
 
+    /// A divisor that is never exactly zero, matching the Metal helper.
+    /// Non-zero values and NaNs are passed through unchanged.
+    public static func nonZeroDenominator(_ value: Float) -> Float {
+        value == 0 ? 1 : value
+    }
+
     /// The signed power `spow(x, p) = sign(x) · |x| ** p`.
     public static func spow(_ x: Float, _ p: Float) -> Float {
         let magnitude = pow(abs(x), p)
         return x < 0 ? -magnitude : magnitude
     }
 
+    /// The angle of a vector, with the singular pair handled explicitly.
+    ///
+    /// `atan2(0, 0)` is **undefined** in IEEE 754-2008: the C library
+    /// returns the signed zeros and the signed multiples of π of the C99
+    /// table, and a GPU whose fast-math mode removes the special case of
+    /// the internal division computes `0 / 0` and returns a NaN.
+    ///
+    /// The singular pair is not a corner case of the engine: the CAM16-UCS
+    /// of a corrected-to-black scan is exactly `(0, -0, -0)`, so the hue of
+    /// the gamut compression *is* `atan2(-0, -0)`.  A NaN there is
+    /// multiplied by the zero chroma (`0 · NaN = NaN`) and poisons the
+    /// whole output of the pixel.
+    ///
+    /// The helper maps the singular pair onto the very values the C99
+    /// table prescribes (i.e. the values `Swift.atan2` returns), so that
+    /// the executable specification of the Metal kernels (`filmAtan2` of
+    /// the shading language) cannot depend on the platform's `atan2`.
+    ///
+    /// - Parameters:
+    ///   - y: the ordinate of the vector.
+    ///   - x: the abscissa of the vector.
+    /// - Returns: the angle, in radians.
+    public static func atan2Safe(_ y: Float, _ x: Float) -> Float {
+        guard x == 0, y == 0 else { return atan2(y, x) }
+        if x.sign == .minus { return y.sign == .minus ? -Float.pi : Float.pi }
+        return y.sign == .minus ? -0.0 : 0.0
+    }
+
     /// The luminance level adaptation factor `F_L`.
     public static func luminanceLevelAdaptationFactor(_ LA: Float) -> Float {
-        let k = 1.0 / (5.0 * LA + 1.0)
+        let k = 1.0 / nonZeroDenominator(5.0 * LA + 1.0)
         let k4 = pow(k, 4.0)
         return 0.2 * k4 * (5.0 * LA)
             + 0.1 * pow(1.0 - k4, 2.0) * spow(5.0 * LA, 1.0 / 3.0)
@@ -509,9 +544,12 @@ public enum FilmPlanEvaluatorFloat32 {
         let cx = spow(FL * abs(rgb.0) / 100.0, 0.42)
         let cy = spow(FL * abs(rgb.1) / 100.0, 0.42)
         let cz = spow(FL * abs(rgb.2) / 100.0, 0.42)
-        let rx = (400.0 * (rgb.0 < 0 ? -1.0 : 1.0) * cx) / (27.13 + cx) + 0.1
-        let ry = (400.0 * (rgb.1 < 0 ? -1.0 : 1.0) * cy) / (27.13 + cy) + 0.1
-        let rz = (400.0 * (rgb.2 < 0 ? -1.0 : 1.0) * cz) / (27.13 + cz) + 0.1
+        let rx = (400.0 * (rgb.0 < 0 ? -1.0 : 1.0) * cx)
+            / nonZeroDenominator(27.13 + cx) + 0.1
+        let ry = (400.0 * (rgb.1 < 0 ? -1.0 : 1.0) * cy)
+            / nonZeroDenominator(27.13 + cy) + 0.1
+        let rz = (400.0 * (rgb.2 < 0 ? -1.0 : 1.0) * cz)
+            / nonZeroDenominator(27.13 + cz) + 0.1
         return (rx, ry, rz)
     }
 
@@ -522,12 +560,19 @@ public enum FilmPlanEvaluatorFloat32 {
         let ax = abs(rgb.0 - 0.1)
         let ay = abs(rgb.1 - 0.1)
         let az = abs(rgb.2 - 0.1)
-        let rx = (rgb.0 - 0.1 < 0 ? -1.0 : 1.0) * 100.0 / FL
-            * spow((27.13 * ax) / (400.0 - ax), 1.0 / 0.42)
-        let ry = (rgb.1 - 0.1 < 0 ? -1.0 : 1.0) * 100.0 / FL
-            * spow((27.13 * ay) / (400.0 - ay), 1.0 / 0.42)
-        let rz = (rgb.2 - 0.1 < 0 ? -1.0 : 1.0) * 100.0 / FL
-            * spow((27.13 * az) / (400.0 - az), 1.0 / 0.42)
+        let safeFL = nonZeroDenominator(FL)
+        let rx = (rgb.0 - 0.1 < 0 ? -1.0 : 1.0) * 100.0 / safeFL
+            * spow(
+                (27.13 * ax) / nonZeroDenominator(400.0 - ax), 1.0 / 0.42
+            )
+        let ry = (rgb.1 - 0.1 < 0 ? -1.0 : 1.0) * 100.0 / safeFL
+            * spow(
+                (27.13 * ay) / nonZeroDenominator(400.0 - ay), 1.0 / 0.42
+            )
+        let rz = (rgb.2 - 0.1 < 0 ? -1.0 : 1.0) * 100.0 / safeFL
+            * spow(
+                (27.13 * az) / nonZeroDenominator(400.0 - az), 1.0 / 0.42
+            )
         return (rx, ry, rz)
     }
 
@@ -540,7 +585,7 @@ public enum FilmPlanEvaluatorFloat32 {
 
     /// The hue angle, in degrees.
     public static func hueAngle(_ a: Float, _ b: Float) -> Float {
-        var angle = atan2(b, a) * (180.0 / Float.pi)
+        var angle = atan2Safe(b, a) * (180.0 / Float.pi)
         angle = angle.truncatingRemainder(dividingBy: 360.0)
         if angle < 0 { angle += 360.0 }
         return angle
@@ -589,15 +634,15 @@ public enum FilmPlanEvaluatorFloat32 {
         let D = Swift.min(
             Swift.max(1.0 * (1.0 - (1.0 / 3.6) * exp((-LA - 42.0) / 92.0)), 0), 1
         )
-        let n = Yb / Yw
+        let n = Yb / nonZeroDenominator(Yw)
         let FL = luminanceLevelAdaptationFactor(LA)
-        let Nbb = 0.725 * pow(1.0 / n, 0.2)
+        let Nbb = 0.725 * pow(1.0 / nonZeroDenominator(n), 0.2)
         let Ncb = Nbb
         let z = 1.48 + sqrt(n)
         let dRGB = (
-            D * Yw / rgbWhite.0 + 1.0 - D,
-            D * Yw / rgbWhite.1 + 1.0 - D,
-            D * Yw / rgbWhite.2 + 1.0 - D
+            D * Yw / nonZeroDenominator(rgbWhite.0) + 1.0 - D,
+            D * Yw / nonZeroDenominator(rgbWhite.1) + 1.0 - D,
+            D * Yw / nonZeroDenominator(rgbWhite.2) + 1.0 - D
         )
         let rgbWhiteCompressed = responseCompressionForward(
             (dRGB.0 * rgbWhite.0, dRGB.1 * rgbWhite.1, dRGB.2 * rgbWhite.2), FL
@@ -612,10 +657,11 @@ public enum FilmPlanEvaluatorFloat32 {
         let h = hueAngle(a, b)
         let et = eccentricityFactor(h)
         let A = achromaticResponse(rgbCompressed, Nbb)
-        let J = 100.0 * spow(A / aw, 0.69 * z)
+        let J = 100.0 * spow(A / nonZeroDenominator(aw), 0.69 * z)
         let t = ((50000.0 / 13.0) * 1.0 * Ncb)
-            * (et * sqrt(a * a + b * b)
-                / (rgbCompressed.0 + rgbCompressed.1 + 21.0 * rgbCompressed.2 / 20.0))
+            * (et * sqrt(a * a + b * b) / nonZeroDenominator(
+                rgbCompressed.0 + rgbCompressed.1 + 21.0 * rgbCompressed.2 / 20.0
+            ))
         let C = spow(t, 0.9) * spow(J / 100.0, 0.5) * spow(1.64 - pow(0.29, n), 0.73)
         let M = C * spow(FL, 0.25)
         return (J, C, M, h)
@@ -636,15 +682,15 @@ public enum FilmPlanEvaluatorFloat32 {
         let D = Swift.min(
             Swift.max(1.0 * (1.0 - (1.0 / 3.6) * exp((-LA - 42.0) / 92.0)), 0), 1
         )
-        let n = Yb / Yw
+        let n = Yb / nonZeroDenominator(Yw)
         let FL = luminanceLevelAdaptationFactor(LA)
-        let Nbb = 0.725 * pow(1.0 / n, 0.2)
+        let Nbb = 0.725 * pow(1.0 / nonZeroDenominator(n), 0.2)
         let Ncb = Nbb
         let z = 1.48 + sqrt(n)
         let dRGB = (
-            D * Yw / rgbWhite.0 + 1.0 - D,
-            D * Yw / rgbWhite.1 + 1.0 - D,
-            D * Yw / rgbWhite.2 + 1.0 - D
+            D * Yw / nonZeroDenominator(rgbWhite.0) + 1.0 - D,
+            D * Yw / nonZeroDenominator(rgbWhite.1) + 1.0 - D,
+            D * Yw / nonZeroDenominator(rgbWhite.2) + 1.0 - D
         )
         let rgbWhiteCompressed = responseCompressionForward(
             (dRGB.0 * rgbWhite.0, dRGB.1 * rgbWhite.1, dRGB.2 * rgbWhite.2), FL
@@ -652,12 +698,16 @@ public enum FilmPlanEvaluatorFloat32 {
         let aw = achromaticResponse(rgbWhiteCompressed, Nbb)
         let JPrime: Float = Swift.max(J, 1e-6)
         let t: Float = spow(
-            C / (sqrt(JPrime / 100.0) * spow(1.64 - pow(0.29, n), 0.73)), 1.0 / 0.9
+            C / nonZeroDenominator(
+                sqrt(JPrime / 100.0) * spow(1.64 - pow(0.29, n), 0.73)
+            ),
+            1.0 / 0.9
         )
         let et: Float = eccentricityFactor(h)
-        let A: Float = aw * spow(J / 100.0, 1.0 / (0.69 * z))
-        let P1: Float = (50000.0 / 13.0) * 1.0 * Ncb * et / t
-        let P2: Float = A / Nbb + 0.305
+        let A: Float = aw * spow(
+            J / 100.0, 1.0 / nonZeroDenominator(0.69 * z)
+        )
+        let P2: Float = A / nonZeroDenominator(Nbb) + 0.305
         let P3: Float = 21.0 / 20.0
         let hr = h * (Float.pi / 180.0)
         let sinHR = sin(hr)
@@ -670,22 +720,31 @@ public enum FilmPlanEvaluatorFloat32 {
         let c27: Float = 27.0 / 1403.0
         let c6300: Float = 6300.0 / 1403.0
         let nValue: Float = P2 * twoP3 * c460
-        if abs(sinHR) >= abs(cosHR) {
-            let P4: Float = P1 / sinHR
-            let ratio: Float = cosHR / sinHR
+        // Match Metal's non-singular arithmetic: fast-math is allowed to
+        // evaluate an unselected branch, so an if around a raw divide is not
+        // a sufficient achromatic guard.
+        let achromatic = t == 0
+        let safeT: Float = achromatic ? 1 : t
+        let P1: Float = (50000.0 / 13.0) * 1.0 * Ncb * et / safeT
+        let useSin = abs(sinHR) >= abs(cosHR)
+        let safeSin: Float = useSin ? sinHR : 1
+        let safeCos: Float = useSin ? 1 : cosHR
+        if useSin {
+            let P4: Float = P1 / safeSin
+            let ratio: Float = cosHR / safeSin
             let first: Float = P4 + twoP3 * c220 * ratio
             let second: Float = -c27 + P3 * c6300
-            b = nValue / (first + second)
+            b = nValue / nonZeroDenominator(first + second)
             a = b * ratio
         } else {
-            let P5: Float = P1 / cosHR
-            let ratio: Float = sinHR / cosHR
+            let P5: Float = P1 / safeCos
+            let ratio: Float = sinHR / safeCos
             let first: Float = P5 + twoP3 * c220
             let second: Float = (c27 - P3 * c6300) * ratio
-            a = nValue / (first - second)
+            a = nValue / nonZeroDenominator(first - second)
             b = a * ratio
         }
-        if t == 0 {
+        if achromatic {
             a = 0
             b = 0
         }
@@ -696,9 +755,9 @@ public enum FilmPlanEvaluatorFloat32 {
         )
         let rgbCompressed = responseCompressionInverse(rgbA, FL)
         let rgb = (
-            rgbCompressed.0 / dRGB.0,
-            rgbCompressed.1 / dRGB.1,
-            rgbCompressed.2 / dRGB.2
+            rgbCompressed.0 / nonZeroDenominator(dRGB.0),
+            rgbCompressed.1 / nonZeroDenominator(dRGB.1),
+            rgbCompressed.2 / nonZeroDenominator(dRGB.2)
         )
         return cam16InverseConeResponse(rgb)
     }
@@ -720,8 +779,8 @@ public enum FilmPlanEvaluatorFloat32 {
         let h = specification.3
         let c1: Float = 0.007
         let c2: Float = 0.0228
-        let Jp = ((1.0 + 100.0 * c1) * J) / (1.0 + c1 * J)
-        let Mp = (1.0 / c2) * log(1.0 + c2 * M)
+        let Jp = ((1.0 + 100.0 * c1) * J) / nonZeroDenominator(1.0 + c1 * J)
+        let Mp = (1.0 / c2) * log(Swift.max(1.0 + c2 * M, 1e-20))
         let hr = h * (Float.pi / 180.0)
         return (Jp, Mp * cos(hr), Mp * sin(hr))
     }
@@ -738,11 +797,11 @@ public enum FilmPlanEvaluatorFloat32 {
         let c2: Float = 0.0228
         let Jp = jab.0
         let Mp = sqrt(jab.1 * jab.1 + jab.2 * jab.2)
-        let J = -Jp / (c1 * Jp - 1.0 - 100.0 * c1)
+        let J = -Jp / nonZeroDenominator(c1 * Jp - 1.0 - 100.0 * c1)
         let M = (exp(Mp * c2) - 1.0) / c2
-        let h = atan2(jab.2, jab.1) * (180.0 / Float.pi)
+        let h = atan2Safe(jab.2, jab.1) * (180.0 / Float.pi)
         let FL = luminanceLevelAdaptationFactor(LA)
-        let C = M / spow(FL, 0.25)
+        let C = M / nonZeroDenominator(spow(FL, 0.25))
         let hue = h < 0 ? h + 360.0 : h
         let xyz = cam16Inverse(
             J, C, hue,
@@ -797,7 +856,7 @@ public enum FilmPlanEvaluatorFloat32 {
                 ) * gamut.whiteJp
             }
             let chroma = sqrt(jab.1 * jab.1 + jab.2 * jab.2)
-            let hue = atan2(jab.2, jab.1)
+            let hue = atan2Safe(jab.2, jab.1)
             let maximum = cMaxLookup(
                 gamut: gamut, lightness: jab.0, hue: hue
             )

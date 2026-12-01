@@ -149,6 +149,37 @@ final class MetalSourceTests: XCTestCase {
         return members
     }
 
+    /// The source of a function or of a kernel of the shading language.
+    ///
+    /// The body is the text between the header of the function and its
+    /// closing brace (the braces are matched, so a nested block does not
+    /// end the body).
+    ///
+    /// - Parameters:
+    ///   - name: the header of the function (e.g. `inline float3 filmCAM16Inverse`).
+    ///   - source: the source of the shading language.
+    /// - Returns: the source of the function, or `nil` when it is not in
+    ///   the source.
+    private static func body(of name: String, in source: String) -> String? {
+        guard let header = source.range(of: name + "(") else { return nil }
+        // The opening brace of the body: the parameters of the functions of
+        // the shading language hold no brace.
+        guard let open = source.range(of: "{", range: header.upperBound..<source.endIndex) else {
+            return nil
+        }
+        var depth = 0
+        var index = open.lowerBound
+        while index < source.endIndex {
+            if source[index] == "{" { depth += 1 }
+            if source[index] == "}" {
+                depth -= 1
+                if depth == 0 { return String(source[header.lowerBound..<index]) }
+            }
+            index = source.index(after: index)
+        }
+        return nil
+    }
+
     /// The buffer indices of a kernel of the shading language.
     private static func bufferIndices(ofKernel name: String, in source: String) -> [Int]? {
         let pattern = try? NSRegularExpression(
@@ -436,6 +467,214 @@ final class MetalSourceTests: XCTestCase {
                 tokens.contains(name),
                 "the shading language uses '\(name)', which Metal does not provide"
             )
+        }
+    }
+
+    /// CAM16's achromatic inverse must not contain a raw division whose
+    /// exceptional result merely happens to be hidden by a structured if.
+    /// Metal's default fast-math compilation may speculate either branch.
+    func testCAM16InverseHasNoSpeculatableSingularDivisors() throws {
+        let shader = Self.shaderSource
+        guard
+            let start = shader.range(of: "inline float3 filmCAM16Inverse("),
+            let end = shader.range(
+                of: "inline float3 filmXYZToCAM16UCS(",
+                range: start.upperBound..<shader.endIndex
+            )
+        else {
+            XCTFail("the CAM16 inverse source was not found")
+            return
+        }
+        let inverse = String(shader[start.lowerBound..<end.lowerBound])
+        let compact = inverse.split { $0.isWhitespace }.joined(separator: " ")
+        XCTAssertTrue(compact.contains("safeT = select(t, 1.0, achromatic)"))
+        XCTAssertTrue(compact.contains("safeSin = select(1.0, sinHR, useSin)"))
+        XCTAssertTrue(compact.contains("safeCos = select(cosHR, 1.0, useSin)"))
+        XCTAssertTrue(compact.contains("a = select(a, 0.0, achromatic)"))
+        XCTAssertTrue(compact.contains("b = select(b, 0.0, achromatic)"))
+
+        let tokens = Self.tokens(of: Self.code(of: inverse))
+        for index in tokens.indices where tokens[index] == "/" && index + 1 < tokens.count {
+            let denominator = tokens[index + 1]
+            XCTAssertFalse(
+                ["t", "sinHR", "cosHR"].contains(denominator),
+                "the CAM16 inverse retains a raw division by \(denominator)"
+            )
+        }
+    }
+
+    /// The shader library is compiled **without** the fast-math mode.
+    ///
+    /// `MTLCompileOptions.fastMathEnabled` defaults to `true`, and the
+    /// default removes the special cases of the exceptional arithmetic: a
+    /// division by zero becomes a multiplication by a reciprocal, and the
+    /// special case of a function such as `atan2` is dropped.  The
+    /// chemistry fixture `kodak_portra_400/kodak_portra_endura/combined/
+    /// direct=False/black=True/white=True` failed twice on the Metal CI
+    /// with `rgbOut[0] = nan` while the CPU reference stayed finite.
+    ///
+    /// The check is a source check: the Metal compiler is not available on
+    /// the Linux box of the CI, but the options of the compilation are in
+    /// the Swift source of the backend.
+    func testTheShaderLibraryIsCompiledWithoutFastMath() throws {
+        let backend = Self.source(of: "Sources/FilmPhysicsMetal/MetalBackend.swift")
+        XCTAssertFalse(backend.isEmpty, "the source of the Metal backend was found")
+        XCTAssertTrue(
+            backend.contains("options.fastMathEnabled = false"),
+            "the backend does not disable the fast-math mode of the Metal compiler"
+        )
+        XCTAssertFalse(
+            backend.contains("makeLibrary(source: source, options: nil)"),
+            "the backend compiles the shaders with the default options "
+                + "(the fast-math mode is on by default)"
+        )
+    }
+
+    /// The hue of the shading language is never the singular pair.
+    ///
+    /// `atan2(0, 0)` is undefined in IEEE 754-2008: the C library returns
+    /// the signed zeros and the signed multiples of π of the C99 table, and
+    /// a GPU whose fast-math mode drops the special case of the internal
+    /// division computes `0 / 0` and returns a NaN.
+    ///
+    /// The singular pair is **not** a corner case: the CAM16-UCS of a
+    /// corrected-to-black scan is exactly `(0, -0, -0)`, so the hue of the
+    /// output gamut compression *is* `atan2(-0, -0)`.  A NaN there is
+    /// multiplied by the zero chroma (`0 · NaN = NaN`) and poisons the
+    /// whole output of the pixel.
+    ///
+    /// The check is a source check: the raw `atan2` must appear **only**
+    /// inside the guarded helper, and the three call sites of the hue must
+    /// use it.
+    func testTheHueOfTheShadingLanguageIsNeverSingular() throws {
+        let shader = Self.shaderSource
+        guard let helper = Self.body(of: "inline float filmAtan2", in: shader) else {
+            XCTFail("the guarded atan2 helper was not found in the shading language")
+            return
+        }
+        // The helper selects the C99 table of the singular pair.
+        let compactHelper = helper.split { $0.isWhitespace }.joined(separator: " ")
+        XCTAssertTrue(
+            compactHelper.contains("const bool singular = (x == 0.0) && (y == 0.0);"),
+            "the guarded atan2 does not test the singular pair"
+        )
+        XCTAssertTrue(
+            compactHelper.contains("select(atan2(y, x), special, singular)"),
+            "the guarded atan2 does not select the value of the singular pair"
+        )
+        XCTAssertTrue(
+            compactHelper.contains("filmSignBit(x)") && compactHelper.contains("filmSignBit(y)"),
+            "the guarded atan2 does not reproduce the signed zeros of the C99 table"
+        )
+
+        // The raw `atan2` appears only in the helper.
+        let code = Self.code(of: shader)
+        let tokens = Self.tokens(of: code)
+        var occurrences = 0
+        for index in tokens.indices where tokens[index] == "atan2" {
+            occurrences += 1
+            let previous = index > 0 ? tokens[index - 1] : ""
+            let isTheCall = previous == "select" || previous == "("
+            XCTAssertTrue(
+                isTheCall,
+                "the shading language calls the raw 'atan2' outside of the "
+                    + "guarded helper (token \(index))"
+            )
+        }
+        XCTAssertGreaterThan(occurrences, 0, "the shading language uses atan2")
+
+        // The three call sites of the hue use the helper.
+        for name in [
+            "inline float filmHueAngle",
+            "inline float3 filmCAM16UCStoXYZ",
+            "kernel void filmGamutCompress",
+        ] {
+            guard let body = Self.body(of: name, in: shader) else {
+                XCTFail("the source of '\(name)' was not found")
+                continue
+            }
+            let compact = body.split { $0.isWhitespace }.joined(separator: " ")
+            XCTAssertTrue(
+                compact.contains("filmAtan2("),
+                "'\(name)' does not use the guarded atan2"
+            )
+        }
+    }
+
+    /// The singular divisors of the colour path are guarded.
+    ///
+    /// The whole path of the output of a render (the scan, the gamut
+    /// compression and the output transfer function) is checked: every
+    /// division must divide by a constant, by a never-zero denominator
+    /// (`filmNonZeroDenominator`) or by one of the explicitly selected
+    /// safe divisors.  A raw division by a value that can be zero is the
+    /// singularity that produced the `rgbOut[0] = nan` of the Metal CI.
+    func testTheSingularDivisorsOfTheColourPathAreGuarded() throws {
+        let shader = Self.shaderSource
+        // The divisors that are known to be never zero.
+        let safe: Set<String> = [
+            "safeFL", "safeT", "safeSin", "safeCos", "safeX", "safePower",
+            "safeMaximum", "safeNormalisation", "safeDRGB", "denominator",
+        ]
+        // The constants of the shading language (the `#define`s).
+        var constants = Set<String>()
+        let definePattern = try? NSRegularExpression(pattern: #"#define\s+(\w+)\s+"#)
+        if let definePattern {
+            let range = NSRange(shader.startIndex..., in: shader)
+            constants = Set(definePattern.matches(in: shader, range: range).compactMap {
+                match -> String? in
+                guard let swiftRange = Range(match.range(at: 1), in: shader) else { return nil }
+                return String(shader[swiftRange])
+            })
+        }
+        let functions = [
+            "inline float filmLuminanceLevelAdaptationFactor",
+            "inline float3 filmResponseCompressionForward",
+            "inline float3 filmResponseCompressionInverse",
+            "inline float4 filmCAM16Forward",
+            "inline float3 filmCAM16Inverse",
+            "inline float3 filmXYZToCAM16UCS",
+            "inline float3 filmCAM16UCStoXYZ",
+            "inline float filmReinhardKnee",
+            "inline float filmCMaxLookup",
+            "inline float filmSRGBEncode",
+            "kernel void filmScanXYZ",
+            "kernel void filmGamutCompress",
+            "kernel void filmEncodeOutput",
+        ]
+        for name in functions {
+            guard let body = Self.body(of: name, in: shader) else {
+                XCTFail("the source of '\(name)' was not found")
+                continue
+            }
+            // The local constants of the body (a literal value): they are
+            // never zero either.
+            var localConstants = Set<String>()
+            let constPattern = try? NSRegularExpression(
+                pattern: #"const\s+(?:float|int|uint)\s+(\w+)\s*=\s*-?\d+(?:\.\d+)?\s*;"#
+            )
+            if let constPattern {
+                let range = NSRange(body.startIndex..., in: body)
+                localConstants = Set(constPattern.matches(in: body, range: range).compactMap {
+                    match -> String? in
+                    guard let swiftRange = Range(match.range(at: 1), in: body) else { return nil }
+                    return String(body[swiftRange])
+                })
+            }
+            let tokens = Self.tokens(of: Self.code(of: body))
+            for index in tokens.indices where tokens[index] == "/" && index + 1 < tokens.count {
+                let denominator = tokens[index + 1]
+                if denominator.first?.isNumber == true { continue }
+                if denominator == "filmNonZeroDenominator" { continue }
+                if safe.contains(denominator) { continue }
+                if constants.contains(denominator) { continue }
+                if localConstants.contains(denominator) { continue }
+                XCTFail(
+                    "'\(name)' divides by the unguarded '\(denominator)': the "
+                        + "denominator must be a constant, a "
+                        + "'filmNonZeroDenominator' or one of the safe divisors"
+                )
+            }
         }
     }
 

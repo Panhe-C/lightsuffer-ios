@@ -993,14 +993,15 @@ the historical slice rows that are now ported):
 | F | the other stocks and papers (148 looks upstream) | — | **ported in slice 4** — the 28 profiles are bundled and the 148 looks are validated |
 | G | the 3D LUT approximations (`use_enlarger_lut`, `use_scanner_lut`) | `runtime/*` | the port always runs the exact spectral path |
 | H | the camera band pass filter (`camera.filter_uv` / `filter_ir`) and the highlight boost | `model/color_filters.py::compute_band_pass_filter` | inactive at the upstream defaults |
-| I | the print density curve morph (`print_render.density_curves_morph`) | `model/develop.py::develop_print_morph` | ported but inactive (the upstream default is off) |
+| I | the print density curve morph (`print_render.density_curves_morph`) | `model/develop.py::develop_print_morph` | **ported** in `PrintCurvesMorph`; eight live App controls, CPU curve preparation consumed by Metal. Upstream defaults: active, gamma factors 1, exhaustion 0 (identity). See §7.14. |
 | J | the hanatos 2025 log exposure correction surface (`apply_hanatos2025_adaptation_surface`) | `utils/spectral_upsampling.py` | ported but inactive (the upstream default is off) |
 
 The **black / white printing exposure correction** and the **black / white XYZ
 correction** *are* ported (`Sources/FilmPhysics/ColorReference.swift`); they
-are inactive in the reference fixtures (the scanner correction is disabled),
-so the parity test does not exercise them — only a smoke test
-(`testBlackAndWhiteCorrectionRuns`) runs that path.
+are inactive in the original slice fixtures. The focused `chemistry.json`
+fixtures now exercise corrections on/off and black-only/white-only, with and
+without creative chemistry. Encoded sRGB levels are decoded before the linear
+XYZ correction, matching the upstream service.
 
 The **direct scan of a slide** (the `scan_film` + `positive` branch of the
 black / white reference) is exercised by the slice 4 fixture: the reference
@@ -1232,6 +1233,7 @@ Other measured quantities:
 | `Tests/FilmPhysicsTests/Slice1ParityTests.swift` | The tap by tap parity of the four parameter cases, the print balance reference, the exposure factor and the black / white correction path. |
 | `Tests/FilmPhysicsTests/Slice2ParityTests.swift` | The whole pipeline from `rgb_in` against the four slice 2 cases, the hanatos 2025 tc LUT, the CAM16-UCS model (forward and round trip), the output gamut compressor and the colour matrices. |
 | `Tests/FilmPhysicsTests/AutoExposureTests.swift` | CPU auto exposure: both preview variants, all seven methods plus unknown, all 16 EV fixtures, full-pipeline AE off / on / +0.75 EV compensation, print-balance separation, init acceptance, and the bit-identical AE-off path. |
+| `Tests/FilmPhysicsTests/PrintCurvesMorphTests.swift` | All eight print media x twelve chemistry cases against upstream curves, pipeline taps and both plan evaluators, default identity, direct-scan bypass, black/white reference independence, exhaustion invariants and invalid-input rejection. |
 | `Tests/FilmPhysicsTests/SpatialParityTests.swift` | The parity of the ten spatial effect cases of the slice 5 (the halation, the highlight boost, the DIR coupler diffusion, the diffusion filters, the lens blurs and the unsharp mask) and the parity of the image space helpers (the FIR and the IIR Gaussian, the exponential filter and the `reflect` boundary). |
 | `Tests/FilmPhysicsTests/GrainStatisticsTests.swift` | The statistical validation of the grain of the negative against the two upstream references (the fast kernels and the exact SciPy generators), the validation of the **exact** samplers of the port against the default upstream path (no allowance), the determinism of the seed, the timing of the grain of a 1024 × 1024 image and the invariance of the grain off path. |
 | `Tests/FilmPhysicsTests/GlareStatisticsTests.swift` | The statistical validation of the glare of the print against the upstream, the determinism of the seed and the absence of glare on a directly scanned film. |
@@ -1965,6 +1967,171 @@ device.
 
 ---
 
+### 7.14 Print chemistry (coupled gamma and developer exhaustion)
+
+`PrintCurvesMorphParams` mirrors all eight controls of the upstream s023 model:
+active, global/fast/slow/R/G/B gamma factors and developer exhaustion. The
+effective gamma is the product of global, band and channel factors; the fast
+layer is the lowest center, and the slow factor applies to both remaining
+layers. Centers and sigmas are divided by that gamma, with sigma floored at
+0.05; amplitudes stay fixed. Exhaustion blends the normal CDF with the matched
+Gumbel-max CDF. A common offset per channel preserves the gamma-adjusted
+model's density at zero log exposure. The bounded monotone root uses bisection
+to the upstream's 1e-10 exposure tolerance rather than SciPy's Brent solver.
+
+`Printing.develop(logRaw:printProfile:morph:)` and `FilmRenderPlan` use the same
+curve preparation. Metal consumes the existing curve buffer and interpolation
+kernel; no per-pixel root solving or new shader is introduced. Direct scans
+bypass print chemistry. The black/white reference service always evaluates
+the stock curves, never creative morphed curves.
+
+`tools/gen_chemistry_fixtures.py` runs unmodified upstream commit `3bb2c2d`.
+It captures eight print media x twelve cases, including isolated gamma controls,
+combined controls, exhaustion 0/0.5/1 and the sigma-floor corner, plus ten
+pipeline cases. Curves and taps are packed as little-endian float32; earlier
+fixture families are unchanged. Curve parity is gated at 5e-7 absolute density
+error; full output and CPU/Metal parity at mean Delta E2000 < 0.01 and max < 0.05.
+The App catalog now has 92 applied + 6 basic-owned + 6 external + 14 unavailable
+paths. Physical-device photo/export acceptance remains outstanding.
+
+The expanded correction fixtures exposed three pre-existing parity bugs, now
+fixed: encoded sRGB scanner levels were used directly as linear XYZ targets;
+the slide filming-exposure correction had an extra reciprocal; and render
+plans overwrote direct-scan film references with those of the unused print
+medium. Corrections remain off by default. With corrections enabled, the
+fixtures now cover print, negative direct scan (no correction upstream),
+and Velvia slide direct scan on CPU, both plan evaluators and Metal.
+
+Local focused validation (macOS Metal, Release): curve maximum absolute error
+2.3826e-7 across 96 cases; CPU output vs Python mean Delta E2000
+0.00201-0.00312 and maximum < 0.00961 across ten pipelines. For all eight
+media x twelve controls on Metal, the largest CPU/GPU mean is 0.002407 and
+the worst pixel 0.009658. These small deterministic fixtures disable spatial
+and stochastic effects; they do not establish real-iPhone export acceptance.
+
+Final local regression on 2026-11-13: `swift test -c release` ran 201 tests
+with zero failures and one skip (only the opt-in `RUN_TIMING` test). Actual
+Metal parity and grain tests ran. The unsigned generic iOS Simulator App
+build also succeeded. No physical-device or interactive photo/export run is
+claimed by this checkpoint.
+
+Metal correction follow-ups (2026-12-01): commit `4ab7694` moved the CAM16
+`P1 = … / t` division behind `if (t != 0)`, but that was **not sufficient** on
+Metal CI. The fresh macOS Metal run still produced `rgbOut[0] = nan` for
+`kodak_portra_400/kodak_portra_endura/combined/direct=False/black=True/white=True`;
+the other chemistry cases and the release timing passed. The failure is not
+recorded here as fixed on Metal until a new Mac run demonstrates it.
+
+A stage-by-stage Float32 replay of that exact fixture found five
+corrected-to-black pixels (0, 1, 2, 60 and 123). Their scan correction,
+XYZ-to-RGB conversion and CAM16 forward transform are finite; the correction
+produces exact zero XYZ/RGB and CAM16 forward produces `J = C = M = 0`, so the
+inverse receives `t = 0`. The response-compression denominator and the
+CAM16-UCS logarithm are also in their finite domains at this boundary. The
+first singular arithmetic on the path is therefore the CAM16 inverse's
+opponent-coordinate reconstruction, not the scan correction or output
+transfer function. This replay is arithmetic evidence, not a Metal stage trace.
+
+The remaining root cause is relying on control flow to suppress exceptional
+arithmetic while `makeLibrary(source:options: nil)` uses the default
+`MTLCompileOptions.fastMathEnabled == true`: fast-math may speculate the raw
+division even when the structured `if` does not select it. The inverse now
+uses `select` to choose a never-zero `safeT`, computes `P1` only with that
+denominator, and selects zero opponent coordinates for the achromatic case.
+Its sine/cosine divisors are likewise selected so even a speculated hue branch
+cannot divide by zero. `FilmPlanEvaluatorFloat32` mirrors the same arithmetic.
+The selected non-achromatic formulas are unchanged; no output-stage NaN
+replacement was added, **the fast-math mode remained enabled in that
+checkpoint**, and neither curve data nor ΔE gates changed.
+
+The Double CPU pipeline and both plan evaluators match upstream on this case
+and remain finite. Chemistry tests explicitly reject non-finite CPU,
+plan-evaluator and Metal output before computing ΔE; the all-medium Metal
+chemistry test now makes the same explicit finite-output checks. A CAM16
+black/hue regression test and a Linux source check reject reintroduction of
+raw `/ t`, `/ sinHR` or `/ cosHR` in the inverse. Validation in this environment
+is Linux-only: **Metal has still not been run on a Mac here**. Metal CI must
+stay green for `combined/direct=False/black=True/white=True`, including the
+unchanged mean < 0.01 and max < 0.05 gates.
+
+#### The second failure: `7e025fb` failed exactly like `4ab7694`
+
+Metal CI run <https://github.com/Panhe-C/lightsuffer-ios/actions/runs/46688099869>
+(commit `7e025fb`, 2026-12-02) reproduced the failure of `4ab7694`
+**verbatim**: `rgbOut[0] = nan` at the same pixel of the same case
+(`kodak_portra_400/kodak_portra_endura/combined/direct=False/black=True/white=True`),
+the other chemistry cases green, the release timing green, the build green.
+The branch-free CAM16 inverse of `7e025fb` (the `select`ed `safeT`, `safeSin`
+and `safeCos`) did **not** stop the NaN on a real GPU.
+
+The conclusion is that the NaN was **never** the `P1 = … / t` division, or
+not only: the Float32 replay of the chain, which is the executable
+specification of the kernels, cannot see the singularity that the GPU sees.
+The replay runs on Swift, where `atan2` is the C library's, and the CPU
+reference and the two plan evaluators were finite all along.
+
+#### The singularity the replay could not see: the hue
+
+The CAM16-UCS of a corrected-to-black scan is **exactly** `(0, -0, -0)`:
+
+* the scan correction multiplies the tristimulus values by `0`, so the XYZ
+  and the linear RGB of the pixel are exactly zero;
+* the CAM16 forward transform of the black gives `J = C = M = 0`, and the
+  CAM16-UCS conversion gives `Jp = 0` and `Mp = 0`;
+* `Mp · cos(h)` and `Mp · sin(h)` are therefore `±0`, and the **sign** is
+  negative (the hue of the achromatic axis is π).
+
+The hue of the output gamut compression is therefore
+`atan2(-0, -0)` — the one pair IEEE 754-2008 leaves **undefined**. The C
+library returns `-π` (finite), which is why the CPU reference and the Float32
+replay are finite; a GPU whose fast-math mode drops the special case of the
+internal division computes `0 / 0` and returns a NaN. The NaN does not stay
+in the hue: the chroma of the pixel is exactly zero, so the hue is
+multiplied by zero — `0 · NaN = NaN` — and the NaN enters the CAM16-UCS
+inverse, where it survives the achromatic selection (the colourfulness is
+NaN, so `t` is NaN and the case is not achromatic) and reaches `rgbOut`.
+
+This is the arithmetic of the failure, and it is consistent with every
+observation: the same pixel, the same NaN, on two different source patches,
+invisible to a Float32 replay.
+
+#### What this checkpoint changes
+
+| The change | The reason |
+|---|---|
+| `MTLCompileOptions.fastMathEnabled = false` in `MetalBackend.compileLibrary` | the fast-math mode is what removes the special cases of the exceptional arithmetic (`0 / 0` inside `atan2`, a division by zero turned into a multiplication by a reciprocal). The default of the Metal compiler is `true`, and the backend now says `false` explicitly. The safe-arithmetic guards of the shaders are **kept**: they are the second line, not the first. |
+| `filmAtan2` in the shading language | the singular pair `atan2(±0, ±0)` is mapped onto the values of the C99 table (the signed zeros and the signed multiples of π), i.e. the values the CPU reference returns. The helper is branch free (`select`), so a compiler that evaluates the `atan2` speculatively still discards its result. The three call sites of the hue (`filmHueAngle`, `filmCAM16UCStoXYZ`, `filmGamutCompress`) use it. |
+| `filmNonZeroDenominator` on the whole colour path | every divisor that can be zero on a corrected-to-black (or near-black) pixel is now never zero: the CAM16 forward (`Yw`, `n`, `aw`, the cone responses), the CAM16 inverse (`Nbb`, `0.69 z`, `dRGB`, the response-compression `400 - ax` and `F_L`), the CAM16-UCS conversion (`1 + c1 J`, `c1 Jp - 1 - 100 c1`, `F_L^{1/4}`), the scan (`scanNormalization`, the correction scale), the Reinhard knee and the `cMax` lookup. The `Float32` executable specification mirrors every one of them. |
+| `log(max(1 + c2 M, 1e-20))` and `pow(max(value, 0), 1/2.4)` | the logarithm of the CAM16-UCS and the power of the sRGB encoding stay in the real domain even when the argument is speculated to be negative. |
+| the `METAL-NONFINITE` dump of the Metal chemistry test | the next red log names the **first bad stage** of the chain (`log_e_film`, `cmy_film`, `log_e_print`, `cmy_print`, `scan_xyz`, `linear_rgb`, `post_gamut_rgb`, `rgb_out`) instead of only the final NaN. The taps of the three last stages were added to `MetalRenderTaps` for that purpose. The dump prints **nothing** on a green run, and it neither hides the non-finite value nor changes the ΔE comparison. |
+
+The ΔE gates are untouched (the chemistry case keeps mean < 0.01 and max <
+0.05, the grain keeps `k = 7.8362`), the default grain sampler stays `.fast`,
+and `chemistry.json` is not edited.
+
+#### The new Linux guards
+
+The Linux box cannot execute the Metal kernels, so the invariants of this
+checkpoint are checked statically and arithmetically:
+
+| The check | The file |
+|---|---|
+| the backend compiles the shaders **without** the fast-math mode | `MetalSourceTests.testTheShaderLibraryIsCompiledWithoutFastMath` |
+| the raw `atan2` appears only inside the guarded helper, and the three call sites of the hue use it | `MetalSourceTests.testTheHueOfTheShadingLanguageIsNeverSingular` |
+| every division of the colour path divides by a constant, by a never-zero denominator or by an explicitly selected safe divisor | `MetalSourceTests.testTheSingularDivisorsOfTheColourPathAreGuarded` |
+| the guarded angle is the angle of the C99 table, and it does not change the regular angles | `CAM16SingularityTests.testTheGuardedAngleMatchesTheC99Table` |
+| a NaN hue poisons the output of a black pixel (`0 · NaN = NaN`) | `CAM16SingularityTests.testANaNHuePoisonsTheOutputOfABlackPixel` |
+| the corrected-to-black scan of the failing fixture case reaches the singular hue, and the compression of the black is finite | `CAM16SingularityTests.testTheCorrectedToBlackScanReachesTheSingularHue` |
+| the five corrected-to-black pixels of the failing case are finite and exactly black on the CPU and on the `Float32` plan | `CAM16SingularityTests.testTheCorrectedToBlackPixelsOfTheFailingCaseAreFinite` |
+
+The local Linux regression of this checkpoint is green (199 tests, one skip:
+the opt-in `RUN_TIMING` test). **No Mac Metal run is claimed here**: the
+fixture `combined/direct=False/black=True/white=True` is still to be
+confirmed by the Metal CI, with the unchanged mean < 0.01 and max < 0.05
+gates. The `METAL-NONFINITE` lines of the log are the instrument of that
+confirmation: if the NaN is still there, the log now says which stage
+produced it.
+
 ## 8. Next steps
 
 * Regenerate the slice 6 fixture with **more upstream seeds** (12 today): the
@@ -1978,8 +2145,9 @@ device.
   hand-off and App toggle are implemented; a GPU meter is not required for correctness.
 * Port the remaining gamut compression algorithms (`oklch`, `aces_rgc`,
   `oklrab`, `jzazbz`) and the `mallett2019` RGB → raw method.
-* Bundle the other stocks and papers (the upstream ships 20 films and 8
-  papers, i.e. 132 looks) and extend the parity fixtures to them.
-* The Metal port of the engine (phase P3) is in place and parity-tested
-  against this CPU reference (§7, CI run 43149838375).  The next product
-  phase is the SwiftUI app shell (P4); it is not started here.
+* Validate the existing 148-look catalog, App photo/save flows, RAW accuracy
+  and large-image export memory on physical iPhones. The catalog, Metal
+  backend and SwiftUI app shell are implemented; this is acceptance work,
+  not an unstarted port.
+* Add user presets/state persistence, zoom/pan, file input/output and sharing
+  to the existing App workflow.

@@ -223,6 +223,35 @@ final class FilmPlanEvaluatorTests: XCTestCase {
         print("")
     }
 
+    // MARK: - CAM16 boundary arithmetic
+
+    /// A corrected-to-black scan reaches the achromatic CAM16 inverse with
+    /// J = C = t = 0.  Exercise every hue quadrant as well as the actual
+    /// signed-zero CAM16-UCS round trip: the inverse must be finite without
+    /// relying on a singular intermediate being discarded later.
+    func testCAM16BlackRoundTripIsFiniteAtEveryHue() throws {
+        let whiteValues = RGBColourspace.sRGB.whitepointXYZ
+        let white = (Float(whiteValues[0]), Float(whiteValues[1]), Float(whiteValues[2]))
+        for hue in stride(from: Float(0), through: 315, by: 45) {
+            let xyz = FilmPlanEvaluatorFloat32.cam16Inverse(
+                0, 0, hue, white, 64, 20
+            )
+            for (channel, value) in [xyz.0, xyz.1, xyz.2].enumerated() {
+                XCTAssertTrue(value.isFinite, "hue \(hue), channel \(channel)")
+                XCTAssertEqual(value, 0, accuracy: 1e-6, "hue \(hue), channel \(channel)")
+            }
+        }
+
+        let black = (Float(0), Float(0), Float(0))
+        let jab = FilmPlanEvaluatorFloat32.xyzToCAM16UCS(black, white, 64, 20)
+        XCTAssertTrue(jab.0.isFinite && jab.1.isFinite && jab.2.isFinite)
+        let roundTrip = FilmPlanEvaluatorFloat32.cam16UCStoXYZ(jab, white, 64, 20)
+        for (channel, value) in [roundTrip.0, roundTrip.1, roundTrip.2].enumerated() {
+            XCTAssertTrue(value.isFinite, "round trip, channel \(channel)")
+            XCTAssertEqual(value, 0, accuracy: 1e-6, "round trip, channel \(channel)")
+        }
+    }
+
     // MARK: - The slice 2 cases
 
     /// The plan evaluator reproduces the CPU pipeline of the slice 2.

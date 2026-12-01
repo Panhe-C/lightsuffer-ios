@@ -91,6 +91,104 @@ final class MetalParityTests: XCTestCase {
         return maximum
     }
 
+    /// The stages of the chain, in the order of the pipeline.
+    ///
+    /// The order matters: the **first** stage whose triplet holds a
+    /// non-finite value is the stage that produced it.
+    private struct ChainStage {
+        /// The name of the tap (the name of the log line).
+        let name: String
+        /// The tap itself.
+        let image: RGBImage
+    }
+
+    /// Dumps the stages around a non-finite output of the chemistry fixture
+    /// that repeatedly fails only on a real Metal device.
+    ///
+    /// The fixture case that fails is
+    /// `kodak_portra_400/kodak_portra_endura/combined/direct=False/black=True/white=True`
+    /// (`rgbOut[0] = nan` on the Metal CI of the runs `46688099869` and of
+    /// the commit `4ab7694`), but the dump is not restricted to it: every
+    /// case of the fixture is watched, because a green run prints **nothing**
+    /// and a red run must name the first bad stage of whichever case fails.
+    ///
+    /// The render is the normal `collectTaps: true` plan entry point
+    /// (`MetalBackend.render(_:plan:)`), so the dump sees exactly the
+    /// intermediate values the GPU produced.  The dump neither hides the
+    /// non-finite value nor changes the ΔE comparison: the assertions below
+    /// still fail on the non-finite output.
+    ///
+    /// - Parameters:
+    ///   - taps: the taps of the render.
+    ///   - name: the name of the case (it is printed in the log).
+    private func dumpNonFiniteChemistryTaps(_ taps: MetalRenderTaps, name: String) {
+        let stages = [
+            ChainStage(name: "log_e_film", image: taps.logEFilm),
+            ChainStage(name: "cmy_film", image: taps.cmyFilm),
+            ChainStage(name: "log_e_print", image: taps.logEPrint),
+            ChainStage(name: "cmy_print", image: taps.cmyPrint),
+            ChainStage(name: "scan_xyz", image: taps.scanXYZ),
+            ChainStage(name: "linear_rgb", image: taps.linearRGB),
+            ChainStage(name: "post_gamut_rgb", image: taps.postGamutRGB),
+            ChainStage(name: "rgb_out", image: taps.rgbOut),
+        ]
+        let output = taps.rgbOut.data
+        let broken = output.indices.filter { !output[$0].isFinite }
+        guard !broken.isEmpty else { return }
+
+        /// The triplet of a stage at a pixel.
+        func triplet(_ image: RGBImage, _ pixel: Int) -> String {
+            let start = pixel * 3
+            guard start >= 0, start + 2 < image.data.count else { return "unavailable" }
+            return "[\(image.data[start]), \(image.data[start + 1]), "
+                + "\(image.data[start + 2])]"
+        }
+
+        /// The first stage of the chain whose triplet is not finite.
+        func firstBadStage(_ pixel: Int) -> String {
+            for stage in stages {
+                let start = pixel * 3
+                guard start >= 0, start + 2 < stage.image.data.count else { continue }
+                if stage.image.data[start..<(start + 3)].contains(where: { !$0.isFinite }) {
+                    return stage.name
+                }
+            }
+            return "rgb_out"
+        }
+
+        progress(
+            "METAL-NONFINITE \(name): \(broken.count) non-finite value(s) in "
+                + "rgb_out (the first index is \(broken[0]))"
+        )
+        for index in broken {
+            let pixel = index / 3
+            let details = stages.map {
+                "\($0.name)=\(triplet($0.image, pixel))"
+            }.joined(separator: "; ")
+            progress(
+                "METAL-NONFINITE \(name): index=\(index) pixel=\(pixel) "
+                    + "channel=\(index % 3) value=\(output[index]); "
+                    + "the first bad stage is '\(firstBadStage(pixel))'; "
+                    + details
+            )
+        }
+    }
+
+    /// Asserts that an encoded RGB result contains no NaN or infinity.
+    private func assertFiniteRGB(
+        _ rgb: [Double], label: String,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        let firstNonFinite = rgb.enumerated().first { !$0.element.isFinite }
+        let detail = firstNonFinite.map {
+            " at index \($0.offset): \($0.element)"
+        } ?? ""
+        XCTAssertTrue(
+            firstNonFinite == nil, "\(label): non-finite rgbOut\(detail)",
+            file: file, line: line
+        )
+    }
+
     /// The mean and the standard deviation of every channel of a field.
     private func channelStatistics(_ field: [Double]) -> [(mean: Double, std: Double)] {
         let channels = 3
@@ -111,6 +209,74 @@ final class MetalParityTests: XCTestCase {
     }
 
     // MARK: - The per pixel chain
+
+    func testPrintChemistryMatchesCPUAndUpstreamIncludingBlackWhiteCorrections() throws {
+        let backend = try makeBackend()
+        let fixture = try JSONValue.load(named: "chemistry")
+        let record = try XCTUnwrap(fixture["image"])
+        let image = RGBImage(
+            width: try XCTUnwrap(record["width"]?.int),
+            height: try XCTUnwrap(record["height"]?.int),
+            data: try XCTUnwrap(record.flatDoubles)
+        )
+        for entry in try XCTUnwrap(fixture["pipelines"]?.arrayElements) {
+            let name = try XCTUnwrap(entry["name"]?.string)
+            let film = try ProfileLoader.load(stock: try XCTUnwrap(entry["film_profile"]?.string))
+            let paper = try ProfileLoader.load(stock: try XCTUnwrap(entry["print_profile"]?.string))
+            let params = try makePipelineParams(fixture: entry, film: film, print: paper)
+            let pipeline = try FilmPipeline(params: params)
+            let cpu = try pipeline.process(rgbIn: image)
+            let gpu = try backend.render(image, plan: FilmRenderPlan(pipeline: pipeline))
+            let expected = try XCTUnwrap(entry["taps"]?["rgb_out"]?.flatDoubles)
+            dumpNonFiniteChemistryTaps(gpu, name: name)
+            assertFiniteRGB(cpu.rgbOut.data, label: "CPU \(name)")
+            assertFiniteRGB(gpu.rgbOut.data, label: "Metal \(name)")
+            let error = deltaE(cpu.rgbOut.data, gpu.rgbOut.data)
+            let pythonError = deltaE(expected, gpu.rgbOut.data)
+            progress("METAL-PARITY chemistry \(name): CPU mean \(error.mean), max \(error.max); Python mean \(pythonError.mean), max \(pythonError.max)")
+            XCTAssertLessThan(error.mean, 0.01, name)
+            XCTAssertLessThan(error.max, 0.05, name)
+            XCTAssertLessThan(pythonError.mean, 0.01, name)
+            XCTAssertLessThan(pythonError.max, 0.05, name)
+        }
+    }
+
+    func testPrintChemistryMatchesCPUForEveryMediumAndControl() throws {
+        let backend = try makeBackend()
+        let fixture = try JSONValue.load(named: "chemistry")
+        let record = try XCTUnwrap(fixture["image"])
+        let image = RGBImage(
+            width: try XCTUnwrap(record["width"]?.int),
+            height: try XCTUnwrap(record["height"]?.int),
+            data: try XCTUnwrap(record.flatDoubles)
+        )
+        let base = try XCTUnwrap(fixture["pipelines"]?.arrayElements?.first)
+        let film = try ProfileLoader.load(stock: "kodak_portra_400")
+        var largestMean = 0.0
+        var largestMax = 0.0
+        for medium in try XCTUnwrap(fixture["curves"]?.arrayElements) {
+            let stock = try XCTUnwrap(medium["stock"]?.string)
+            let paper = try ProfileLoader.load(stock: stock)
+            var params = try makePipelineParams(fixture: base, film: film, print: paper)
+            // Start from stock defaults so the new film/paper pair is digested normally.
+            params.enlarger = EnlargerParams()
+            for entry in try XCTUnwrap(medium["cases"]?.arrayElements) {
+                let name = try XCTUnwrap(entry["name"]?.string)
+                params.printRender.densityCurvesMorph = try XCTUnwrap(entry["params"])
+                    .printCurvesMorphParams()
+                let cpu = try CPUBackend().render(image, params: params)
+                let gpu = try backend.render(image, params: params)
+                assertFiniteRGB(cpu.data, label: "CPU \(stock) / \(name)")
+                assertFiniteRGB(gpu.data, label: "Metal \(stock) / \(name)")
+                let error = deltaE(cpu.data, gpu.data)
+                largestMean = max(largestMean, error.mean)
+                largestMax = max(largestMax, error.max)
+                XCTAssertLessThan(error.mean, 0.01, "\(stock) / \(name)")
+                XCTAssertLessThan(error.max, 0.05, "\(stock) / \(name)")
+            }
+        }
+        progress("METAL-PARITY chemistry 8 media x 12 controls: largest mean \(largestMean), largest pixel \(largestMax)")
+    }
 
     func testAutoExposureMatchesCPUForEveryMethodAndInputTransferFunction() throws {
         let backend = try makeBackend()

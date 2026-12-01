@@ -257,6 +257,13 @@ public struct MetalRenderTaps: Sendable {
     public var logEPrint: RGBImage
     /// The developed densities of the print (empty on the direct scan path).
     public var cmyPrint: RGBImage
+    /// The tristimulus values of the scan, including glare when it is active.
+    public var scanXYZ: RGBImage
+    /// The linear RGB values immediately after the XYZ → RGB conversion.
+    public var linearRGB: RGBImage
+    /// The linear RGB values after gamut compression, before scanner spatial
+    /// effects and output encoding.
+    public var postGamutRGB: RGBImage
     /// The scanned and encoded print.
     public var rgbOut: RGBImage
 
@@ -265,13 +272,20 @@ public struct MetalRenderTaps: Sendable {
         cmyFilm: RGBImage,
         logEPrint: RGBImage,
         cmyPrint: RGBImage,
-        rgbOut: RGBImage
+        rgbOut: RGBImage,
+        scanXYZ: RGBImage? = nil,
+        linearRGB: RGBImage? = nil,
+        postGamutRGB: RGBImage? = nil
     ) {
         self.logEFilm = logEFilm
         self.cmyFilm = cmyFilm
         self.logEPrint = logEPrint
         self.cmyPrint = cmyPrint
         self.rgbOut = rgbOut
+        let empty = RGBImage(width: 0, height: 0, data: [])
+        self.scanXYZ = scanXYZ ?? empty
+        self.linearRGB = linearRGB ?? empty
+        self.postGamutRGB = postGamutRGB ?? empty
     }
 }
 
@@ -369,6 +383,32 @@ public final class MetalBackend: FilmRenderBackend {
     /// package does not rely on SwiftPM compiling the `.metal` files): the
     /// source is read from the resources of the package and handed over to
     /// `makeLibrary(source:options:)`.
+    ///
+    /// ## The fast-math mode is explicitly disabled
+    ///
+    /// `MTLCompileOptions.fastMathEnabled` defaults to `true`, and the
+    /// default is **not** used: the fast-math mode of the Metal compiler
+    /// removes the special cases of the exceptional arithmetic (a division
+    /// by zero becomes a multiplication by a reciprocal, the special case
+    /// of a function such as `atan2` is dropped, …).  The chemistry
+    /// fixture `kodak_portra_400/kodak_portra_endura/combined/direct=False/
+    /// black=True/white=True` failed twice on the Metal CI with
+    /// `rgbOut[0] = nan` — once with the CAM16 inverse behind a structured
+    /// `if` (commit `4ab7694`), once with the same inverse made
+    /// branch-free (commit `7e025fb`) — while the CPU reference and the
+    /// `Float32` executable specification of the kernels stayed finite.
+    ///
+    /// The singularity that the two source-only patches did not reach is
+    /// the **hue** of the output gamut compression: the CAM16-UCS of a
+    /// corrected-to-black scan is exactly `(0, -0, -0)`, so the hue is
+    /// `atan2(-0, -0)`, the one pair the standard leaves undefined.  The
+    /// shaders now map that pair onto the values of the C99 table
+    /// (`filmAtan2`), but the precise IEEE semantics are the foundation
+    /// the guards are built on: the singular divisions are guarded in the
+    /// shaders **and** the compiler is not allowed to speculate them.
+    ///
+    /// The cost is the loss of the fast-math approximations of the
+    /// transcendentals; it is not measured here (no Mac run is claimed).
     static func compileLibrary(device: MTLDevice) throws -> MTLLibrary {
         guard let url = MetalBackend.shaderURL() else {
             throw MetalBackendError.libraryCompilationFailed(
@@ -384,7 +424,10 @@ public final class MetalBackend: FilmRenderBackend {
             )
         }
         do {
-            return try device.makeLibrary(source: source, options: nil)
+            let options = MTLCompileOptions()
+            // The default of the Metal compiler is `true`.
+            options.fastMathEnabled = false
+            return try device.makeLibrary(source: source, options: options)
         } catch {
             throw MetalBackendError.libraryCompilationFailed(String(describing: error))
         }
@@ -978,12 +1021,14 @@ public final class MetalBackend: FilmRenderBackend {
             xyz = glared
         }
 
+        let scanXYZ = xyz
         var rgb = try pool.acquire()
         try dispatch(
             context, "filmXYZToRGB",
             [xyz, rgb, planBuffers.xyzToRGB, planBuffers.params],
             library: library, width: width, height: height
         )
+        let linearRGB = rgb
 
         // The output gamut compression.
         if let cMax = planBuffers.cMax {
@@ -1002,6 +1047,7 @@ public final class MetalBackend: FilmRenderBackend {
             )
             rgb = compressed
         }
+        let postGamutRGB = rgb
 
         // The lens blur of the scanner.
         if plan.params.scanner.lensBlur > 0 {
@@ -1079,7 +1125,10 @@ public final class MetalBackend: FilmRenderBackend {
             cmyPrint: cmyPrintBuffer.map {
                 readBack($0, width: width, height: height)
             } ?? RGBImage(width: 0, height: 0, data: []),
-            rgbOut: rgbOut
+            rgbOut: rgbOut,
+            scanXYZ: readBack(scanXYZ, width: width, height: height),
+            linearRGB: readBack(linearRGB, width: width, height: height),
+            postGamutRGB: readBack(postGamutRGB, width: width, height: height)
         )
     }
 
