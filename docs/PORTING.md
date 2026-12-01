@@ -2015,6 +2015,25 @@ Metal parity and grain tests ran. The unsigned generic iOS Simulator App
 build also succeeded. No physical-device or interactive photo/export run is
 claimed by this checkpoint.
 
+Metal correction follow-up (2026-12-01): the PR #3 Metal CI failure was the
+achromatic boundary of the CAM16 inverse. In the combined-morph + black/white
+case, five dark pixels legitimately clamp to exactly zero in `filmScanXYZ`;
+the corresponding stock-curve case has no zero-clamped pixels. Their CAM16
+round trip has `J = C = t = 0`, but `filmCAM16Inverse` formed `P1 = … / t`
+before its later `t == 0` reset of the opponent coordinates. With Metal
+fast-math, that singular intermediate could leak NaN into `rgbOut`. The
+achromatic branch now leaves `a = b = 0` without forming `P1` or either hue
+quotient; `FilmPlanEvaluatorFloat32` mirrors the same guard. Non-achromatic
+arithmetic, curve preparation, correction parameters and all ΔE gates are
+unchanged.
+
+The Double CPU pipeline and both plan evaluators already matched upstream on
+this case and remain finite. Chemistry tests now explicitly reject every
+non-finite CPU, plan-evaluator or Metal output before computing ΔE. This fix
+was validated on Linux only; no Mac Metal run is claimed here. Metal CI must
+stay green for `combined/direct=False/black=True/white=True`, including the
+unchanged mean < 0.01 and max < 0.05 gates.
+
 ## 8. Next steps
 
 * Regenerate the slice 6 fixture with **more upstream seeds** (12 today): the

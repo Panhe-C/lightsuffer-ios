@@ -91,6 +91,21 @@ final class MetalParityTests: XCTestCase {
         return maximum
     }
 
+    /// Asserts that an encoded RGB result contains no NaN or infinity.
+    private func assertFiniteRGB(
+        _ rgb: [Double], label: String,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        let firstNonFinite = rgb.enumerated().first { !$0.element.isFinite }
+        let detail = firstNonFinite.map {
+            " at index \($0.offset): \($0.element)"
+        } ?? ""
+        XCTAssertTrue(
+            firstNonFinite == nil, "\(label): non-finite rgbOut\(detail)",
+            file: file, line: line
+        )
+    }
+
     /// The mean and the standard deviation of every channel of a field.
     private func channelStatistics(_ field: [Double]) -> [(mean: Double, std: Double)] {
         let channels = 3
@@ -130,6 +145,8 @@ final class MetalParityTests: XCTestCase {
             let cpu = try pipeline.process(rgbIn: image)
             let gpu = try backend.render(image, plan: FilmRenderPlan(pipeline: pipeline))
             let expected = try XCTUnwrap(entry["taps"]?["rgb_out"]?.flatDoubles)
+            assertFiniteRGB(cpu.rgbOut.data, label: "CPU \(name)")
+            assertFiniteRGB(gpu.rgbOut.data, label: "Metal \(name)")
             let error = deltaE(cpu.rgbOut.data, gpu.rgbOut.data)
             let pythonError = deltaE(expected, gpu.rgbOut.data)
             progress("METAL-PARITY chemistry \(name): CPU mean \(error.mean), max \(error.max); Python mean \(pythonError.mean), max \(pythonError.max)")

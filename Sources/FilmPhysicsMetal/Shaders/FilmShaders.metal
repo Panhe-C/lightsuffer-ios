@@ -555,7 +555,6 @@ inline float3 filmCAM16Inverse(
     const float et = filmEccentricityFactor(h);
     const float A = aw * filmSpow(J / 100.0, 1.0 / (0.69 * z));
 
-    const float P1 = (50000.0 / 13.0) * 1.0 * Ncb * et / t;
     const float P2 = A / Nbb + 0.305;
     const float P3 = 21.0 / 20.0;
 
@@ -564,26 +563,28 @@ inline float3 filmCAM16Inverse(
     const float cosHR = cos(hr);
     float a = 0.0;
     float b = 0.0;
-    if (abs(sinHR) >= abs(cosHR)) {
-        const float P4 = P1 / sinHR;
-        const float nValue = P2 * (2.0 + P3) * (460.0 / 1403.0);
-        b = nValue / (
-            P4 + (2.0 + P3) * (220.0 / 1403.0) * (cosHR / sinHR)
-                - (27.0 / 1403.0) + P3 * (6300.0 / 1403.0)
-        );
-        a = b * (cosHR / sinHR);
-    } else {
-        const float P5 = P1 / cosHR;
-        const float nValue = P2 * (2.0 + P3) * (460.0 / 1403.0);
-        a = nValue / (
-            P5 + (2.0 + P3) * (220.0 / 1403.0)
-                - ((27.0 / 1403.0) - P3 * (6300.0 / 1403.0)) * (sinHR / cosHR)
-        );
-        b = a * (sinHR / cosHR);
-    }
-    if (t == 0.0) {
-        a = 0.0;
-        b = 0.0;
+    // The achromatic inverse has a = b = 0.  Do not form P1 = ... / t
+    // first: a fully black corrected scan reaches t == 0, and fast-math
+    // must not turn this branch's unused infinity into a NaN.
+    if (t != 0.0) {
+        const float P1 = (50000.0 / 13.0) * 1.0 * Ncb * et / t;
+        if (abs(sinHR) >= abs(cosHR)) {
+            const float P4 = P1 / sinHR;
+            const float nValue = P2 * (2.0 + P3) * (460.0 / 1403.0);
+            b = nValue / (
+                P4 + (2.0 + P3) * (220.0 / 1403.0) * (cosHR / sinHR)
+                    - (27.0 / 1403.0) + P3 * (6300.0 / 1403.0)
+            );
+            a = b * (cosHR / sinHR);
+        } else {
+            const float P5 = P1 / cosHR;
+            const float nValue = P2 * (2.0 + P3) * (460.0 / 1403.0);
+            a = nValue / (
+                P5 + (2.0 + P3) * (220.0 / 1403.0)
+                    - ((27.0 / 1403.0) - P3 * (6300.0 / 1403.0)) * (sinHR / cosHR)
+            );
+            b = a * (sinHR / cosHR);
+        }
     }
 
     const float3 rgbA = float3(

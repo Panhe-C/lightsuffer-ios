@@ -656,7 +656,6 @@ public enum FilmPlanEvaluatorFloat32 {
         )
         let et: Float = eccentricityFactor(h)
         let A: Float = aw * spow(J / 100.0, 1.0 / (0.69 * z))
-        let P1: Float = (50000.0 / 13.0) * 1.0 * Ncb * et / t
         let P2: Float = A / Nbb + 0.305
         let P3: Float = 21.0 / 20.0
         let hr = h * (Float.pi / 180.0)
@@ -670,24 +669,24 @@ public enum FilmPlanEvaluatorFloat32 {
         let c27: Float = 27.0 / 1403.0
         let c6300: Float = 6300.0 / 1403.0
         let nValue: Float = P2 * twoP3 * c460
-        if abs(sinHR) >= abs(cosHR) {
-            let P4: Float = P1 / sinHR
-            let ratio: Float = cosHR / sinHR
-            let first: Float = P4 + twoP3 * c220 * ratio
-            let second: Float = -c27 + P3 * c6300
-            b = nValue / (first + second)
-            a = b * ratio
-        } else {
-            let P5: Float = P1 / cosHR
-            let ratio: Float = sinHR / cosHR
-            let first: Float = P5 + twoP3 * c220
-            let second: Float = (c27 - P3 * c6300) * ratio
-            a = nValue / (first - second)
-            b = a * ratio
-        }
-        if t == 0 {
-            a = 0
-            b = 0
+        // Match the Metal achromatic branch without ever dividing by zero.
+        if t != 0 {
+            let P1: Float = (50000.0 / 13.0) * 1.0 * Ncb * et / t
+            if abs(sinHR) >= abs(cosHR) {
+                let P4: Float = P1 / sinHR
+                let ratio: Float = cosHR / sinHR
+                let first: Float = P4 + twoP3 * c220 * ratio
+                let second: Float = -c27 + P3 * c6300
+                b = nValue / (first + second)
+                a = b * ratio
+            } else {
+                let P5: Float = P1 / cosHR
+                let ratio: Float = sinHR / cosHR
+                let first: Float = P5 + twoP3 * c220
+                let second: Float = (c27 - P3 * c6300) * ratio
+                a = nValue / (first - second)
+                b = a * ratio
+            }
         }
         let rgbA = (
             (460.0 * P2 + 451.0 * a + 288.0 * b) / 1403.0,

@@ -65,10 +65,12 @@ final class PrintCurvesMorphTests: XCTestCase {
                 XCTAssertLessThan(maxAbsoluteDifference(data, expected), 1e-5, "\(name): \(tap)")
             }
             let expected = try XCTUnwrap(taps["rgb_out"]?.flatDoubles)
+            assertFiniteRGB(result.rgbOut.data, label: "\(name): CPU")
             let pythonError = deltaE(result.rgbOut.data, expected)
             XCTAssertLessThan(pythonError.mean, 0.01, name)
             XCTAssertLessThan(pythonError.max, 0.05, name)
-            for produced in [replay, float32] {
+            for (evaluator, produced) in [("Double plan", replay), ("Float32 plan", float32)] {
+                assertFiniteRGB(produced.rgbOut.data, label: "\(name): \(evaluator)")
                 let error = deltaE(result.rgbOut.data, produced.rgbOut.data)
                 XCTAssertLessThan(error.mean, 0.01, name)
                 XCTAssertLessThan(error.max, 0.05, name)
@@ -156,6 +158,20 @@ final class PrintCurvesMorphTests: XCTestCase {
             logExposure: [0], model: DensityCurvesModel(),
             params: PrintCurvesMorphParams(), profileType: .positive
         ))
+    }
+
+    private func assertFiniteRGB(
+        _ rgb: [Double], label: String,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        let firstNonFinite = rgb.enumerated().first { !$0.element.isFinite }
+        let detail = firstNonFinite.map {
+            " at index \($0.offset): \($0.element)"
+        } ?? ""
+        XCTAssertTrue(
+            firstNonFinite == nil, "\(label): non-finite rgbOut\(detail)",
+            file: file, line: line
+        )
     }
 
     private func deltaE(_ lhs: [Double], _ rhs: [Double]) -> (mean: Double, max: Double) {
