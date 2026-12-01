@@ -91,6 +91,89 @@ final class MetalParityTests: XCTestCase {
         return maximum
     }
 
+    /// The stages of the chain, in the order of the pipeline.
+    ///
+    /// The order matters: the **first** stage whose triplet holds a
+    /// non-finite value is the stage that produced it.
+    private struct ChainStage {
+        /// The name of the tap (the name of the log line).
+        let name: String
+        /// The tap itself.
+        let image: RGBImage
+    }
+
+    /// Dumps the stages around a non-finite output of the chemistry fixture
+    /// that repeatedly fails only on a real Metal device.
+    ///
+    /// The fixture case that fails is
+    /// `kodak_portra_400/kodak_portra_endura/combined/direct=False/black=True/white=True`
+    /// (`rgbOut[0] = nan` on the Metal CI of the runs `46688099869` and of
+    /// the commit `4ab7694`), but the dump is not restricted to it: every
+    /// case of the fixture is watched, because a green run prints **nothing**
+    /// and a red run must name the first bad stage of whichever case fails.
+    ///
+    /// The render is the normal `collectTaps: true` plan entry point
+    /// (`MetalBackend.render(_:plan:)`), so the dump sees exactly the
+    /// intermediate values the GPU produced.  The dump neither hides the
+    /// non-finite value nor changes the ΔE comparison: the assertions below
+    /// still fail on the non-finite output.
+    ///
+    /// - Parameters:
+    ///   - taps: the taps of the render.
+    ///   - name: the name of the case (it is printed in the log).
+    private func dumpNonFiniteChemistryTaps(_ taps: MetalRenderTaps, name: String) {
+        let stages = [
+            ChainStage(name: "log_e_film", image: taps.logEFilm),
+            ChainStage(name: "cmy_film", image: taps.cmyFilm),
+            ChainStage(name: "log_e_print", image: taps.logEPrint),
+            ChainStage(name: "cmy_print", image: taps.cmyPrint),
+            ChainStage(name: "scan_xyz", image: taps.scanXYZ),
+            ChainStage(name: "linear_rgb", image: taps.linearRGB),
+            ChainStage(name: "post_gamut_rgb", image: taps.postGamutRGB),
+            ChainStage(name: "rgb_out", image: taps.rgbOut),
+        ]
+        let output = taps.rgbOut.data
+        let broken = output.indices.filter { !output[$0].isFinite }
+        guard !broken.isEmpty else { return }
+
+        /// The triplet of a stage at a pixel.
+        func triplet(_ image: RGBImage, _ pixel: Int) -> String {
+            let start = pixel * 3
+            guard start >= 0, start + 2 < image.data.count else { return "unavailable" }
+            return "[\(image.data[start]), \(image.data[start + 1]), "
+                + "\(image.data[start + 2])]"
+        }
+
+        /// The first stage of the chain whose triplet is not finite.
+        func firstBadStage(_ pixel: Int) -> String {
+            for stage in stages {
+                let start = pixel * 3
+                guard start >= 0, start + 2 < stage.image.data.count else { continue }
+                if stage.image.data[start..<(start + 3)].contains(where: { !$0.isFinite }) {
+                    return stage.name
+                }
+            }
+            return "rgb_out"
+        }
+
+        progress(
+            "METAL-NONFINITE \(name): \(broken.count) non-finite value(s) in "
+                + "rgb_out (the first index is \(broken[0]))"
+        )
+        for index in broken {
+            let pixel = index / 3
+            let details = stages.map {
+                "\($0.name)=\(triplet($0.image, pixel))"
+            }.joined(separator: "; ")
+            progress(
+                "METAL-NONFINITE \(name): index=\(index) pixel=\(pixel) "
+                    + "channel=\(index % 3) value=\(output[index]); "
+                    + "the first bad stage is '\(firstBadStage(pixel))'; "
+                    + details
+            )
+        }
+    }
+
     /// Asserts that an encoded RGB result contains no NaN or infinity.
     private func assertFiniteRGB(
         _ rgb: [Double], label: String,
@@ -145,6 +228,7 @@ final class MetalParityTests: XCTestCase {
             let cpu = try pipeline.process(rgbIn: image)
             let gpu = try backend.render(image, plan: FilmRenderPlan(pipeline: pipeline))
             let expected = try XCTUnwrap(entry["taps"]?["rgb_out"]?.flatDoubles)
+            dumpNonFiniteChemistryTaps(gpu, name: name)
             assertFiniteRGB(cpu.rgbOut.data, label: "CPU \(name)")
             assertFiniteRGB(gpu.rgbOut.data, label: "Metal \(name)")
             let error = deltaE(cpu.rgbOut.data, gpu.rgbOut.data)

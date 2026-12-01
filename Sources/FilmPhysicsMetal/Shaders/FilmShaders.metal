@@ -205,7 +205,9 @@ inline float filmSRGBEncode(float value) {
     if (value <= 0.0031308) {
         return 12.92 * value;
     }
-    return 1.055 * pow(value, 1.0 / 2.4) - 0.055;
+    // Keep even a speculated power in its real-valued domain. The selected
+    // positive branch is numerically unchanged.
+    return 1.055 * pow(max(value, 0.0), 1.0 / 2.4) - 0.055;
 }
 
 /// The Mitchell-Netravali cubic kernel weight (B = C = 1/3).
@@ -382,15 +384,65 @@ inline float filmSampleCurve(
 
 // MARK: - The CAM16 colour appearance model
 
+/// A divisor that is never exactly zero.
+///
+/// Only the singular value is changed: every finite non-zero denominator,
+/// including a subnormal one, keeps the CPU/Float32 result. NaN is not
+/// replaced here, so an upstream failure remains visible in the stage dump.
+inline float filmNonZeroDenominator(float value) {
+    return select(value, 1.0, value == 0.0);
+}
+
 /// The signed power `spow(x, p) = sign(x) · |x| ** p`.
 inline float filmSpow(float x, float p) {
     const float magnitude = pow(abs(x), p);
     return x < 0.0 ? -magnitude : magnitude;
 }
 
+/// The sign bit of a value.
+///
+/// The bit pattern is read directly, so that the helper does not depend on
+/// the availability of a classification function of the shading language.
+inline bool filmSignBit(float value) {
+    return (as_type<uint>(value) & 0x80000000u) != 0u;
+}
+
+/// The angle of a vector, with the singular pair handled explicitly.
+///
+/// `atan2(0, 0)` is **undefined** in IEEE 754-2008: the standard only
+/// recommends a value, the C library returns the signed zeros and the
+/// signed multiples of π of the C99 table, and a GPU whose fast-math mode
+/// removes the special case of the internal division computes `0 / 0` and
+/// returns a NaN.
+///
+/// The singular pair is **not** a corner case of the engine: the CAM16-UCS
+/// of a corrected-to-black scan is exactly `(0, -0, -0)`, so the hue of
+/// the gamut compression *is* `atan2(-0, -0)`.  A NaN there does not stay
+/// in the hue: it is multiplied by the zero chroma (`0 · NaN = NaN`) and
+/// poisons the whole output of the pixel.
+///
+/// The helper therefore maps the singular pair onto the very values the
+/// CPU reference returns (`Swift.atan2`, i.e. the C99 table), so that the
+/// two implementations agree and no NaN can enter the chain through the
+/// hue.  The selection is branch free: a fast-math compiler may evaluate
+/// the `atan2` speculatively, but the `select` discards its result.
+///
+/// - Parameters:
+///   - y: the ordinate of the vector.
+///   - x: the abscissa of the vector.
+/// - Returns: the angle, in radians.
+inline float filmAtan2(float y, float x) {
+    const bool singular = (x == 0.0) && (y == 0.0);
+    // The C99 table of the singular pair: atan2(±0, ±0).
+    const float special = filmSignBit(x)
+        ? (filmSignBit(y) ? -FILM_PI : FILM_PI)
+        : (filmSignBit(y) ? -0.0 : 0.0);
+    return select(atan2(y, x), special, singular);
+}
+
 /// The luminance level adaptation factor `F_L`.
 inline float filmLuminanceLevelAdaptationFactor(float LA) {
-    const float k = 1.0 / (5.0 * LA + 1.0);
+    const float k = 1.0 / filmNonZeroDenominator(5.0 * LA + 1.0);
     const float k4 = pow(k, 4.0);
     return 0.2 * k4 * (5.0 * LA)
         + 0.1 * pow(1.0 - k4, 2.0) * filmSpow(5.0 * LA, 1.0 / 3.0);
@@ -401,9 +453,12 @@ inline float3 filmResponseCompressionForward(float3 rgb, float FL) {
     const float cx = filmSpow(FL * abs(rgb.x) / 100.0, 0.42);
     const float cy = filmSpow(FL * abs(rgb.y) / 100.0, 0.42);
     const float cz = filmSpow(FL * abs(rgb.z) / 100.0, 0.42);
-    const float rx = (400.0 * (rgb.x < 0.0 ? -1.0 : 1.0) * cx) / (27.13 + cx) + 0.1;
-    const float ry = (400.0 * (rgb.y < 0.0 ? -1.0 : 1.0) * cy) / (27.13 + cy) + 0.1;
-    const float rz = (400.0 * (rgb.z < 0.0 ? -1.0 : 1.0) * cz) / (27.13 + cz) + 0.1;
+    const float rx = (400.0 * (rgb.x < 0.0 ? -1.0 : 1.0) * cx)
+        / filmNonZeroDenominator(27.13 + cx) + 0.1;
+    const float ry = (400.0 * (rgb.y < 0.0 ? -1.0 : 1.0) * cy)
+        / filmNonZeroDenominator(27.13 + cy) + 0.1;
+    const float rz = (400.0 * (rgb.z < 0.0 ? -1.0 : 1.0) * cz)
+        / filmNonZeroDenominator(27.13 + cz) + 0.1;
     return float3(rx, ry, rz);
 }
 
@@ -415,12 +470,19 @@ inline float3 filmResponseCompressionInverse(float3 rgb, float FL) {
     const float ax = abs(rgb.x - 0.1);
     const float ay = abs(rgb.y - 0.1);
     const float az = abs(rgb.z - 0.1);
-    rx = (rgb.x - 0.1 < 0.0 ? -1.0 : 1.0) * 100.0 / FL
-        * filmSpow((27.13 * ax) / (400.0 - ax), 1.0 / 0.42);
-    ry = (rgb.y - 0.1 < 0.0 ? -1.0 : 1.0) * 100.0 / FL
-        * filmSpow((27.13 * ay) / (400.0 - ay), 1.0 / 0.42);
-    rz = (rgb.z - 0.1 < 0.0 ? -1.0 : 1.0) * 100.0 / FL
-        * filmSpow((27.13 * az) / (400.0 - az), 1.0 / 0.42);
+    const float safeFL = filmNonZeroDenominator(FL);
+    rx = (rgb.x - 0.1 < 0.0 ? -1.0 : 1.0) * 100.0 / safeFL
+        * filmSpow(
+            (27.13 * ax) / filmNonZeroDenominator(400.0 - ax), 1.0 / 0.42
+        );
+    ry = (rgb.y - 0.1 < 0.0 ? -1.0 : 1.0) * 100.0 / safeFL
+        * filmSpow(
+            (27.13 * ay) / filmNonZeroDenominator(400.0 - ay), 1.0 / 0.42
+        );
+    rz = (rgb.z - 0.1 < 0.0 ? -1.0 : 1.0) * 100.0 / safeFL
+        * filmSpow(
+            (27.13 * az) / filmNonZeroDenominator(400.0 - az), 1.0 / 0.42
+        );
     return float3(rx, ry, rz);
 }
 
@@ -431,7 +493,7 @@ inline float filmAchromaticResponse(float3 rgb, float Nbb) {
 
 /// The hue angle, in degrees.
 inline float filmHueAngle(float a, float b) {
-    float angle = atan2(b, a) * (180.0 / FILM_PI);
+    float angle = filmAtan2(b, a) * (180.0 / FILM_PI);
     angle = fmod(angle, 360.0);
     if (angle < 0.0) {
         angle += 360.0;
@@ -481,16 +543,16 @@ inline float4 filmCAM16Forward(
         0.0,
         1.0
     );
-    const float n = Yb / Yw;
+    const float n = Yb / filmNonZeroDenominator(Yw);
     const float FL = filmLuminanceLevelAdaptationFactor(LA);
-    const float Nbb = 0.725 * pow(1.0 / n, 0.2);
+    const float Nbb = 0.725 * pow(1.0 / filmNonZeroDenominator(n), 0.2);
     const float Ncb = Nbb;
     const float z = 1.48 + sqrt(n);
 
     const float3 dRGB = float3(
-        D * Yw / rgbWhite.x + 1.0 - D,
-        D * Yw / rgbWhite.y + 1.0 - D,
-        D * Yw / rgbWhite.z + 1.0 - D
+        D * Yw / filmNonZeroDenominator(rgbWhite.x) + 1.0 - D,
+        D * Yw / filmNonZeroDenominator(rgbWhite.y) + 1.0 - D,
+        D * Yw / filmNonZeroDenominator(rgbWhite.z) + 1.0 - D
     );
     const float3 rgbWhiteCompressed = filmResponseCompressionForward(dRGB * rgbWhite, FL);
     const float aw = filmAchromaticResponse(rgbWhiteCompressed, Nbb);
@@ -504,10 +566,11 @@ inline float4 filmCAM16Forward(
     const float et = filmEccentricityFactor(h);
     const float A = filmAchromaticResponse(rgbCompressed, Nbb);
 
-    const float J = 100.0 * filmSpow(A / aw, 0.69 * z);
+    const float J = 100.0 * filmSpow(A / filmNonZeroDenominator(aw), 0.69 * z);
     const float t = ((50000.0 / 13.0) * 1.0 * Ncb)
-        * (et * sqrt(a * a + b * b)
-            / (rgbCompressed.x + rgbCompressed.y + 21.0 * rgbCompressed.z / 20.0));
+        * (et * sqrt(a * a + b * b) / filmNonZeroDenominator(
+            rgbCompressed.x + rgbCompressed.y + 21.0 * rgbCompressed.z / 20.0
+        ));
     const float C = filmSpow(t, 0.9) * filmSpow(J / 100.0, 0.5)
         * filmSpow(1.64 - pow(0.29, n), 0.73);
     const float M = C * filmSpow(FL, 0.25);
@@ -533,29 +596,33 @@ inline float3 filmCAM16Inverse(
         0.0,
         1.0
     );
-    const float n = Yb / Yw;
+    const float n = Yb / filmNonZeroDenominator(Yw);
     const float FL = filmLuminanceLevelAdaptationFactor(LA);
-    const float Nbb = 0.725 * pow(1.0 / n, 0.2);
+    const float Nbb = 0.725 * pow(1.0 / filmNonZeroDenominator(n), 0.2);
     const float Ncb = Nbb;
     const float z = 1.48 + sqrt(n);
 
     const float3 dRGB = float3(
-        D * Yw / rgbWhite.x + 1.0 - D,
-        D * Yw / rgbWhite.y + 1.0 - D,
-        D * Yw / rgbWhite.z + 1.0 - D
+        D * Yw / filmNonZeroDenominator(rgbWhite.x) + 1.0 - D,
+        D * Yw / filmNonZeroDenominator(rgbWhite.y) + 1.0 - D,
+        D * Yw / filmNonZeroDenominator(rgbWhite.z) + 1.0 - D
     );
     const float3 rgbWhiteCompressed = filmResponseCompressionForward(dRGB * rgbWhite, FL);
     const float aw = filmAchromaticResponse(rgbWhiteCompressed, Nbb);
 
     const float JPrime = max(J, 1e-6);
     const float t = filmSpow(
-        C / (sqrt(JPrime / 100.0) * filmSpow(1.64 - pow(0.29, n), 0.73)),
+        C / filmNonZeroDenominator(
+            sqrt(JPrime / 100.0) * filmSpow(1.64 - pow(0.29, n), 0.73)
+        ),
         1.0 / 0.9
     );
     const float et = filmEccentricityFactor(h);
-    const float A = aw * filmSpow(J / 100.0, 1.0 / (0.69 * z));
+    const float A = aw * filmSpow(
+        J / 100.0, 1.0 / filmNonZeroDenominator(0.69 * z)
+    );
 
-    const float P2 = A / Nbb + 0.305;
+    const float P2 = A / filmNonZeroDenominator(Nbb) + 0.305;
     const float P3 = 21.0 / 20.0;
 
     const float hr = h * (FILM_PI / 180.0);
@@ -577,19 +644,21 @@ inline float3 filmCAM16Inverse(
         const float P4 = P1 / safeSin;
         const float ratio = cosHR / safeSin;
         const float nValue = P2 * (2.0 + P3) * (460.0 / 1403.0);
-        b = nValue / (
-            P4 + (2.0 + P3) * (220.0 / 1403.0) * ratio
-                - (27.0 / 1403.0) + P3 * (6300.0 / 1403.0)
-        );
+        // The terms are grouped exactly as the executable specification
+        // groups them (`FilmPlanEvaluatorFloat32`): the floating point
+        // addition is not associative, and the GPU and the specification
+        // must agree bit for bit.
+        const float first = P4 + (2.0 + P3) * (220.0 / 1403.0) * ratio;
+        const float second = -(27.0 / 1403.0) + P3 * (6300.0 / 1403.0);
+        b = nValue / filmNonZeroDenominator(first + second);
         a = b * ratio;
     } else {
         const float P5 = P1 / safeCos;
         const float ratio = sinHR / safeCos;
         const float nValue = P2 * (2.0 + P3) * (460.0 / 1403.0);
-        a = nValue / (
-            P5 + (2.0 + P3) * (220.0 / 1403.0)
-                - ((27.0 / 1403.0) - P3 * (6300.0 / 1403.0)) * ratio
-        );
+        const float first = P5 + (2.0 + P3) * (220.0 / 1403.0);
+        const float second = ((27.0 / 1403.0) - P3 * (6300.0 / 1403.0)) * ratio;
+        a = nValue / filmNonZeroDenominator(first - second);
         b = a * ratio;
     }
     a = select(a, 0.0, achromatic);
@@ -602,8 +671,12 @@ inline float3 filmCAM16Inverse(
     );
 
     const float3 rgbCompressed = filmResponseCompressionInverse(rgbA, FL);
-    const float3 rgb = rgbCompressed / dRGB;
-    return filmCAM16InverseConeResponse(rgb);
+    const float3 safeDRGB = float3(
+        filmNonZeroDenominator(dRGB.x),
+        filmNonZeroDenominator(dRGB.y),
+        filmNonZeroDenominator(dRGB.z)
+    );
+    return filmCAM16InverseConeResponse(rgbCompressed / safeDRGB);
 }
 
 /// The CAM16-UCS coordinates of an XYZ triplet (the scale 1 domain).
@@ -620,8 +693,9 @@ inline float3 filmXYZToCAM16UCS(
 
     const float c1 = 0.007;
     const float c2 = 0.0228;
-    const float Jp = ((1.0 + 100.0 * c1) * J) / (1.0 + c1 * J);
-    const float Mp = (1.0 / c2) * log(1.0 + c2 * M);
+    const float Jp = ((1.0 + 100.0 * c1) * J)
+        / filmNonZeroDenominator(1.0 + c1 * J);
+    const float Mp = (1.0 / c2) * log(max(1.0 + c2 * M, 1e-20));
     const float hr = h * (FILM_PI / 180.0);
     return float3(Jp, Mp * cos(hr), Mp * sin(hr));
 }
@@ -637,11 +711,11 @@ inline float3 filmCAM16UCStoXYZ(
     const float c2 = 0.0228;
     const float Jp = jab.x;
     const float Mp = sqrt(jab.y * jab.y + jab.z * jab.z);
-    const float J = -Jp / (c1 * Jp - 1.0 - 100.0 * c1);
+    const float J = -Jp / filmNonZeroDenominator(c1 * Jp - 1.0 - 100.0 * c1);
     const float M = (exp(Mp * c2) - 1.0) / c2;
-    const float h = atan2(jab.z, jab.y) * (180.0 / FILM_PI);
+    const float h = filmAtan2(jab.z, jab.y) * (180.0 / FILM_PI);
     const float FL = filmLuminanceLevelAdaptationFactor(LA);
-    const float C = M / filmSpow(FL, 0.25);
+    const float C = M / filmNonZeroDenominator(filmSpow(FL, 0.25));
     const float hue = h < 0.0 ? h + 360.0 : h;
     return filmCAM16Inverse(J, C, hue, xyzWhite * 100.0, LA, Yb) / 100.0;
 }
@@ -1733,7 +1807,8 @@ kernel void filmScanXYZ(
         z += value * cmfs[wavelength * 3 + 2];
     }
     const float normalisation = params.scanNormalization;
-    float3 xyz = float3(x / normalisation, y / normalisation, z / normalisation);
+    const float safeNormalisation = filmNonZeroDenominator(normalisation);
+    float3 xyz = float3(x / safeNormalisation, y / safeNormalisation, z / safeNormalisation);
     xyz = max(xyz, 0.0) + 1e-10;
 
     if (params.correctionActive > 0.5) {
@@ -1742,7 +1817,7 @@ kernel void filmScanXYZ(
             0.0,
             1.0
         );
-        const float scale = corrected / (xyz.y + 1e-10);
+        const float scale = corrected / filmNonZeroDenominator(xyz.y + 1e-10);
         xyz = xyz * scale;
     }
     dst[pixel * 3] = xyz.x;
@@ -1776,8 +1851,14 @@ inline float filmReinhardKnee(float d, float threshold, float limit, float power
         return d;
     }
     const float scale = limit - threshold;
-    const float x = (d - threshold) / scale;
-    const float y = x / pow(1.0 + pow(x, power), 1.0 / power);
+    const float x = (d - threshold) / filmNonZeroDenominator(scale);
+    // Fast-math may evaluate the power even when the early return is taken.
+    // Its selected domain is already non-negative; clamping only protects
+    // the unselected path from a fractional power of a negative value.
+    const float safeX = max(x, 0.0);
+    const float safePower = filmNonZeroDenominator(power);
+    const float denominator = pow(1.0 + pow(safeX, safePower), 1.0 / safePower);
+    const float y = safeX / filmNonZeroDenominator(denominator);
     return threshold + scale * y;
 }
 
@@ -1799,7 +1880,7 @@ inline float filmCMaxLookup(
     const float lightnessEnd = lightnessStart + lightnessStep * float(lightnessCount - 1);
     const float clampedLightness = clamp(lightness, lightnessStart, lightnessEnd);
 
-    const float hueIndex = (hue - hueStart) / hueStep;
+    const float hueIndex = (hue - hueStart) / filmNonZeroDenominator(hueStep);
     const float hueFloor = floor(hueIndex);
     int hueLow = int(hueFloor) % int(hueCount);
     if (hueLow < 0) {
@@ -1809,7 +1890,8 @@ inline float filmCMaxLookup(
     const float hueFraction = hueIndex - hueFloor;
 
     const float lightnessIndex = (clampedLightness - lightnessStart)
-        / (lightnessEnd - lightnessStart) * float(lightnessCount - 1);
+        / filmNonZeroDenominator(lightnessEnd - lightnessStart)
+        * float(lightnessCount - 1);
     const float lightnessFloor = floor(lightnessIndex);
     const int lightnessLow = clamp(int(lightnessFloor), 0, int(lightnessCount) - 2);
     const int lightnessHigh = lightnessLow + 1;
@@ -1864,7 +1946,7 @@ kernel void filmGamutCompress(
     float3 jab = filmXYZToCAM16UCS(xyz, whiteXYZ, params.cam16LA, params.cam16Yb);
 
     if (params.lightnessActive > 0.5) {
-        const float normalised = jab.x / params.cam16WhiteJp;
+        const float normalised = jab.x / filmNonZeroDenominator(params.cam16WhiteJp);
         jab.x = filmReinhardKnee(
             normalised,
             params.lightnessKneeThreshold,
@@ -1874,7 +1956,7 @@ kernel void filmGamutCompress(
     }
 
     const float chroma = sqrt(jab.y * jab.y + jab.z * jab.z);
-    const float hue = atan2(jab.z, jab.y);
+    const float hue = filmAtan2(jab.z, jab.y);
     const float maximum = filmCMaxLookup(
         cMax,
         params.cMaxLightnessCount,

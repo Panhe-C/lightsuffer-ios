@@ -2041,8 +2041,8 @@ denominator, and selects zero opponent coordinates for the achromatic case.
 Its sine/cosine divisors are likewise selected so even a speculated hue branch
 cannot divide by zero. `FilmPlanEvaluatorFloat32` mirrors the same arithmetic.
 The selected non-achromatic formulas are unchanged; no output-stage NaN
-replacement was added, fast-math remains enabled, and neither curve data nor
-ΔE gates changed.
+replacement was added, **the fast-math mode remained enabled in that
+checkpoint**, and neither curve data nor ΔE gates changed.
 
 The Double CPU pipeline and both plan evaluators match upstream on this case
 and remain finite. Chemistry tests explicitly reject non-finite CPU,
@@ -2053,6 +2053,84 @@ raw `/ t`, `/ sinHR` or `/ cosHR` in the inverse. Validation in this environment
 is Linux-only: **Metal has still not been run on a Mac here**. Metal CI must
 stay green for `combined/direct=False/black=True/white=True`, including the
 unchanged mean < 0.01 and max < 0.05 gates.
+
+#### The second failure: `7e025fb` failed exactly like `4ab7694`
+
+Metal CI run <https://github.com/Panhe-C/lightsuffer-ios/actions/runs/46688099869>
+(commit `7e025fb`, 2026-12-02) reproduced the failure of `4ab7694`
+**verbatim**: `rgbOut[0] = nan` at the same pixel of the same case
+(`kodak_portra_400/kodak_portra_endura/combined/direct=False/black=True/white=True`),
+the other chemistry cases green, the release timing green, the build green.
+The branch-free CAM16 inverse of `7e025fb` (the `select`ed `safeT`, `safeSin`
+and `safeCos`) did **not** stop the NaN on a real GPU.
+
+The conclusion is that the NaN was **never** the `P1 = … / t` division, or
+not only: the Float32 replay of the chain, which is the executable
+specification of the kernels, cannot see the singularity that the GPU sees.
+The replay runs on Swift, where `atan2` is the C library's, and the CPU
+reference and the two plan evaluators were finite all along.
+
+#### The singularity the replay could not see: the hue
+
+The CAM16-UCS of a corrected-to-black scan is **exactly** `(0, -0, -0)`:
+
+* the scan correction multiplies the tristimulus values by `0`, so the XYZ
+  and the linear RGB of the pixel are exactly zero;
+* the CAM16 forward transform of the black gives `J = C = M = 0`, and the
+  CAM16-UCS conversion gives `Jp = 0` and `Mp = 0`;
+* `Mp · cos(h)` and `Mp · sin(h)` are therefore `±0`, and the **sign** is
+  negative (the hue of the achromatic axis is π).
+
+The hue of the output gamut compression is therefore
+`atan2(-0, -0)` — the one pair IEEE 754-2008 leaves **undefined**. The C
+library returns `-π` (finite), which is why the CPU reference and the Float32
+replay are finite; a GPU whose fast-math mode drops the special case of the
+internal division computes `0 / 0` and returns a NaN. The NaN does not stay
+in the hue: the chroma of the pixel is exactly zero, so the hue is
+multiplied by zero — `0 · NaN = NaN` — and the NaN enters the CAM16-UCS
+inverse, where it survives the achromatic selection (the colourfulness is
+NaN, so `t` is NaN and the case is not achromatic) and reaches `rgbOut`.
+
+This is the arithmetic of the failure, and it is consistent with every
+observation: the same pixel, the same NaN, on two different source patches,
+invisible to a Float32 replay.
+
+#### What this checkpoint changes
+
+| The change | The reason |
+|---|---|
+| `MTLCompileOptions.fastMathEnabled = false` in `MetalBackend.compileLibrary` | the fast-math mode is what removes the special cases of the exceptional arithmetic (`0 / 0` inside `atan2`, a division by zero turned into a multiplication by a reciprocal). The default of the Metal compiler is `true`, and the backend now says `false` explicitly. The safe-arithmetic guards of the shaders are **kept**: they are the second line, not the first. |
+| `filmAtan2` in the shading language | the singular pair `atan2(±0, ±0)` is mapped onto the values of the C99 table (the signed zeros and the signed multiples of π), i.e. the values the CPU reference returns. The helper is branch free (`select`), so a compiler that evaluates the `atan2` speculatively still discards its result. The three call sites of the hue (`filmHueAngle`, `filmCAM16UCStoXYZ`, `filmGamutCompress`) use it. |
+| `filmNonZeroDenominator` on the whole colour path | every divisor that can be zero on a corrected-to-black (or near-black) pixel is now never zero: the CAM16 forward (`Yw`, `n`, `aw`, the cone responses), the CAM16 inverse (`Nbb`, `0.69 z`, `dRGB`, the response-compression `400 - ax` and `F_L`), the CAM16-UCS conversion (`1 + c1 J`, `c1 Jp - 1 - 100 c1`, `F_L^{1/4}`), the scan (`scanNormalization`, the correction scale), the Reinhard knee and the `cMax` lookup. The `Float32` executable specification mirrors every one of them. |
+| `log(max(1 + c2 M, 1e-20))` and `pow(max(value, 0), 1/2.4)` | the logarithm of the CAM16-UCS and the power of the sRGB encoding stay in the real domain even when the argument is speculated to be negative. |
+| the `METAL-NONFINITE` dump of the Metal chemistry test | the next red log names the **first bad stage** of the chain (`log_e_film`, `cmy_film`, `log_e_print`, `cmy_print`, `scan_xyz`, `linear_rgb`, `post_gamut_rgb`, `rgb_out`) instead of only the final NaN. The taps of the three last stages were added to `MetalRenderTaps` for that purpose. The dump prints **nothing** on a green run, and it neither hides the non-finite value nor changes the ΔE comparison. |
+
+The ΔE gates are untouched (the chemistry case keeps mean < 0.01 and max <
+0.05, the grain keeps `k = 7.8362`), the default grain sampler stays `.fast`,
+and `chemistry.json` is not edited.
+
+#### The new Linux guards
+
+The Linux box cannot execute the Metal kernels, so the invariants of this
+checkpoint are checked statically and arithmetically:
+
+| The check | The file |
+|---|---|
+| the backend compiles the shaders **without** the fast-math mode | `MetalSourceTests.testTheShaderLibraryIsCompiledWithoutFastMath` |
+| the raw `atan2` appears only inside the guarded helper, and the three call sites of the hue use it | `MetalSourceTests.testTheHueOfTheShadingLanguageIsNeverSingular` |
+| every division of the colour path divides by a constant, by a never-zero denominator or by an explicitly selected safe divisor | `MetalSourceTests.testTheSingularDivisorsOfTheColourPathAreGuarded` |
+| the guarded angle is the angle of the C99 table, and it does not change the regular angles | `CAM16SingularityTests.testTheGuardedAngleMatchesTheC99Table` |
+| a NaN hue poisons the output of a black pixel (`0 · NaN = NaN`) | `CAM16SingularityTests.testANaNHuePoisonsTheOutputOfABlackPixel` |
+| the corrected-to-black scan of the failing fixture case reaches the singular hue, and the compression of the black is finite | `CAM16SingularityTests.testTheCorrectedToBlackScanReachesTheSingularHue` |
+| the five corrected-to-black pixels of the failing case are finite and exactly black on the CPU and on the `Float32` plan | `CAM16SingularityTests.testTheCorrectedToBlackPixelsOfTheFailingCaseAreFinite` |
+
+The local Linux regression of this checkpoint is green (199 tests, one skip:
+the opt-in `RUN_TIMING` test). **No Mac Metal run is claimed here**: the
+fixture `combined/direct=False/black=True/white=True` is still to be
+confirmed by the Metal CI, with the unchanged mean < 0.01 and max < 0.05
+gates. The `METAL-NONFINITE` lines of the log are the instrument of that
+confirmation: if the NaN is still there, the log now says which stage
+produced it.
 
 ## 8. Next steps
 
