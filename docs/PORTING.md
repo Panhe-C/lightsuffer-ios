@@ -2015,22 +2015,42 @@ Metal parity and grain tests ran. The unsigned generic iOS Simulator App
 build also succeeded. No physical-device or interactive photo/export run is
 claimed by this checkpoint.
 
-Metal correction follow-up (2026-12-01): the PR #3 Metal CI failure was the
-achromatic boundary of the CAM16 inverse. In the combined-morph + black/white
-case, five dark pixels legitimately clamp to exactly zero in `filmScanXYZ`;
-the corresponding stock-curve case has no zero-clamped pixels. Their CAM16
-round trip has `J = C = t = 0`, but `filmCAM16Inverse` formed `P1 = … / t`
-before its later `t == 0` reset of the opponent coordinates. With Metal
-fast-math, that singular intermediate could leak NaN into `rgbOut`. The
-achromatic branch now leaves `a = b = 0` without forming `P1` or either hue
-quotient; `FilmPlanEvaluatorFloat32` mirrors the same guard. Non-achromatic
-arithmetic, curve preparation, correction parameters and all ΔE gates are
-unchanged.
+Metal correction follow-ups (2026-12-01): commit `4ab7694` moved the CAM16
+`P1 = … / t` division behind `if (t != 0)`, but that was **not sufficient** on
+Metal CI. The fresh macOS Metal run still produced `rgbOut[0] = nan` for
+`kodak_portra_400/kodak_portra_endura/combined/direct=False/black=True/white=True`;
+the other chemistry cases and the release timing passed. The failure is not
+recorded here as fixed on Metal until a new Mac run demonstrates it.
 
-The Double CPU pipeline and both plan evaluators already matched upstream on
-this case and remain finite. Chemistry tests now explicitly reject every
-non-finite CPU, plan-evaluator or Metal output before computing ΔE. This fix
-was validated on Linux only; no Mac Metal run is claimed here. Metal CI must
+A stage-by-stage Float32 replay of that exact fixture found five
+corrected-to-black pixels (0, 1, 2, 60 and 123). Their scan correction,
+XYZ-to-RGB conversion and CAM16 forward transform are finite; the correction
+produces exact zero XYZ/RGB and CAM16 forward produces `J = C = M = 0`, so the
+inverse receives `t = 0`. The response-compression denominator and the
+CAM16-UCS logarithm are also in their finite domains at this boundary. The
+first singular arithmetic on the path is therefore the CAM16 inverse's
+opponent-coordinate reconstruction, not the scan correction or output
+transfer function. This replay is arithmetic evidence, not a Metal stage trace.
+
+The remaining root cause is relying on control flow to suppress exceptional
+arithmetic while `makeLibrary(source:options: nil)` uses the default
+`MTLCompileOptions.fastMathEnabled == true`: fast-math may speculate the raw
+division even when the structured `if` does not select it. The inverse now
+uses `select` to choose a never-zero `safeT`, computes `P1` only with that
+denominator, and selects zero opponent coordinates for the achromatic case.
+Its sine/cosine divisors are likewise selected so even a speculated hue branch
+cannot divide by zero. `FilmPlanEvaluatorFloat32` mirrors the same arithmetic.
+The selected non-achromatic formulas are unchanged; no output-stage NaN
+replacement was added, fast-math remains enabled, and neither curve data nor
+ΔE gates changed.
+
+The Double CPU pipeline and both plan evaluators match upstream on this case
+and remain finite. Chemistry tests explicitly reject non-finite CPU,
+plan-evaluator and Metal output before computing ΔE; the all-medium Metal
+chemistry test now makes the same explicit finite-output checks. A CAM16
+black/hue regression test and a Linux source check reject reintroduction of
+raw `/ t`, `/ sinHR` or `/ cosHR` in the inverse. Validation in this environment
+is Linux-only: **Metal has still not been run on a Mac here**. Metal CI must
 stay green for `combined/direct=False/black=True/white=True`, including the
 unchanged mean < 0.01 and max < 0.05 gates.
 

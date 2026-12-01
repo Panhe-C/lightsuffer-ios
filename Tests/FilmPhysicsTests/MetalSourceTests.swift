@@ -439,6 +439,39 @@ final class MetalSourceTests: XCTestCase {
         }
     }
 
+    /// CAM16's achromatic inverse must not contain a raw division whose
+    /// exceptional result merely happens to be hidden by a structured if.
+    /// Metal's default fast-math compilation may speculate either branch.
+    func testCAM16InverseHasNoSpeculatableSingularDivisors() throws {
+        let shader = Self.shaderSource
+        guard
+            let start = shader.range(of: "inline float3 filmCAM16Inverse("),
+            let end = shader.range(
+                of: "inline float3 filmXYZToCAM16UCS(",
+                range: start.upperBound..<shader.endIndex
+            )
+        else {
+            XCTFail("the CAM16 inverse source was not found")
+            return
+        }
+        let inverse = String(shader[start.lowerBound..<end.lowerBound])
+        let compact = inverse.split { $0.isWhitespace }.joined(separator: " ")
+        XCTAssertTrue(compact.contains("safeT = select(t, 1.0, achromatic)"))
+        XCTAssertTrue(compact.contains("safeSin = select(1.0, sinHR, useSin)"))
+        XCTAssertTrue(compact.contains("safeCos = select(cosHR, 1.0, useSin)"))
+        XCTAssertTrue(compact.contains("a = select(a, 0.0, achromatic)"))
+        XCTAssertTrue(compact.contains("b = select(b, 0.0, achromatic)"))
+
+        let tokens = Self.tokens(of: Self.code(of: inverse))
+        for index in tokens.indices where tokens[index] == "/" && index + 1 < tokens.count {
+            let denominator = tokens[index + 1]
+            XCTAssertFalse(
+                ["t", "sinHR", "cosHR"].contains(denominator),
+                "the CAM16 inverse retains a raw division by \(denominator)"
+            )
+        }
+    }
+
     /// The shading language uses no keyword as an identifier.
     ///
     /// A keyword of the Metal shading language is a reserved word: it

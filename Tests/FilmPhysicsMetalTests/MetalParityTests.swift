@@ -182,6 +182,8 @@ final class MetalParityTests: XCTestCase {
                     .printCurvesMorphParams()
                 let cpu = try CPUBackend().render(image, params: params)
                 let gpu = try backend.render(image, params: params)
+                assertFiniteRGB(cpu.data, label: "CPU \(stock) / \(name)")
+                assertFiniteRGB(gpu.data, label: "Metal \(stock) / \(name)")
                 let error = deltaE(cpu.data, gpu.data)
                 largestMean = max(largestMean, error.mean)
                 largestMax = max(largestMax, error.max)

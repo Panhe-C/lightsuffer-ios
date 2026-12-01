@@ -669,24 +669,33 @@ public enum FilmPlanEvaluatorFloat32 {
         let c27: Float = 27.0 / 1403.0
         let c6300: Float = 6300.0 / 1403.0
         let nValue: Float = P2 * twoP3 * c460
-        // Match the Metal achromatic branch without ever dividing by zero.
-        if t != 0 {
-            let P1: Float = (50000.0 / 13.0) * 1.0 * Ncb * et / t
-            if abs(sinHR) >= abs(cosHR) {
-                let P4: Float = P1 / sinHR
-                let ratio: Float = cosHR / sinHR
-                let first: Float = P4 + twoP3 * c220 * ratio
-                let second: Float = -c27 + P3 * c6300
-                b = nValue / (first + second)
-                a = b * ratio
-            } else {
-                let P5: Float = P1 / cosHR
-                let ratio: Float = sinHR / cosHR
-                let first: Float = P5 + twoP3 * c220
-                let second: Float = (c27 - P3 * c6300) * ratio
-                a = nValue / (first - second)
-                b = a * ratio
-            }
+        // Match Metal's non-singular arithmetic: fast-math is allowed to
+        // evaluate an unselected branch, so an if around a raw divide is not
+        // a sufficient achromatic guard.
+        let achromatic = t == 0
+        let safeT: Float = achromatic ? 1 : t
+        let P1: Float = (50000.0 / 13.0) * 1.0 * Ncb * et / safeT
+        let useSin = abs(sinHR) >= abs(cosHR)
+        let safeSin: Float = useSin ? sinHR : 1
+        let safeCos: Float = useSin ? 1 : cosHR
+        if useSin {
+            let P4: Float = P1 / safeSin
+            let ratio: Float = cosHR / safeSin
+            let first: Float = P4 + twoP3 * c220 * ratio
+            let second: Float = -c27 + P3 * c6300
+            b = nValue / (first + second)
+            a = b * ratio
+        } else {
+            let P5: Float = P1 / safeCos
+            let ratio: Float = sinHR / safeCos
+            let first: Float = P5 + twoP3 * c220
+            let second: Float = (c27 - P3 * c6300) * ratio
+            a = nValue / (first - second)
+            b = a * ratio
+        }
+        if achromatic {
+            a = 0
+            b = 0
         }
         let rgbA = (
             (460.0 * P2 + 451.0 * a + 288.0 * b) / 1403.0,
