@@ -65,6 +65,50 @@ swift test --build-system native --filter LightSufferPreviewTests
    the compact bottom film strip.  Press/hold displays the original scaled photo;
    releasing restores the grade.
 
+### Pinch, pan, compare and zoom detail
+
+The main preview supports **1×–8×** anchored pinch zoom (`MagnifyGesture`).
+Fit (1×) is the minimum. Dragging pans only above 1×, and the shared geometry
+clamps both axes so no image edge can be dragged inside the viewport; an axis
+that still fits remains centred. A double tap (`SpatialTapGesture`) animates to
+2× around the tapped location, or back to fit when already zoomed. Choosing a
+new photo immediately restores fit. The `preview.image` accessibility
+identifier, label, zoom value and gesture hint are attached to the main image;
+the transient detail overlay is accessibility-hidden.
+
+A 350 ms long press still reveals the original, at 1× and while zoomed, with
+the same scale and offset as the grade. Releasing restores the grade. Pinch,
+pan, double tap and the sequenced long-press/drag compare gesture are composed
+on one clipped viewport. Starting pinch or pan cancels compare; a drag large
+enough to pan also cancels a pending long press, and once compare is held its
+original is not replaced by the detail overlay.
+
+At **2× or more**, gesture end starts a separate **300 ms** zoom-detail
+debounce. `PreviewZoomGeometry` maps the visible aspect-fit viewport (including
+letterboxing and pan) to an EXIF-upright integer source crop. The app decodes
+that crop from the retained original bytes through the same Image I/O /
+CIRAWFilter and floating-point ColorSync policy, renders it at the display
+pixel density with a **2048 px long-edge cap**, and places it over the exact
+source rectangle. The normal 1280 px preview remains underneath while decoding
+and rendering, and remains the fallback if detail rendering fails. A separate
+zoom generation cancels stale work on every transform, photo, look, input or
+border change. RAW detail can still require a full-sensor demosaic internally;
+only the floating-point output bitmap and engine render are crop-sized.
+
+The detail render uses the existing Metal/CPU preview backend and the frozen
+whole-preview auto-exposure metering, never a newly metered crop. A virtual
+whole-frame reference size and `ExportSpatialPolicy.parametersForTile` preserve
+physical pixel size at the higher sampling density. No engine source, grain
+sampler or numerical gate changes. Detail is deliberately disabled while an
+export border is shown, because that framed canvas is not a direct source-photo
+rectangle; pinch/pan/compare still work with the scaled base preview.
+
+`PreviewZoomGeometry` is Foundation-only and Linux-tested for scale/offset
+clamping, aspect-fit letterboxing, source-edge limits, anchored pinch and double
+tap, source/view round trips, integer crop bounds and the 2048 px cap. SwiftUI
+gesture behaviour, Core Image crop orientation, actual detail sharpness and
+Metal execution are not exercised by those Linux tests.
+
 The basic sheet maps AE/metering to `camera.autoExposure` and
 `camera.autoExposureMethod`, camera EV to `camera.exposureCompensationEV`, grain/halation
 toggles to their `active` fields, and halation amount to
@@ -417,7 +461,10 @@ the guards of the unported algorithms.
 They do **not** execute CIRAWFilter, ColorSync, Metal or SwiftUI and do not
 verify a real device. No preview ΔE or RAW colour accuracy has been measured on
 a device in this step, and the SwiftUI sheet of the advanced panel has not been
-exercised on a device either.
+exercised on a device either. The new pinch/pan/double-tap/compare composition,
+Core Image crop orientation and zoom-detail overlay likewise require macOS/iOS
+build and device or Simulator acceptance; this Linux step verifies only their
+platform-neutral geometry.
 
 ### Local acceptance (2026-11-13)
 

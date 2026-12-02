@@ -6,6 +6,11 @@ import LightSufferPreview
 import PhotosUI
 import SwiftUI
 
+struct RenderedPreviewDetail: @unchecked Sendable {
+    let image: CGImage
+    let plan: PreviewZoomDetailPlan
+}
+
 @MainActor
 final class PreviewViewModel: ObservableObject {
     enum Activity: Equatable {
@@ -29,6 +34,10 @@ final class PreviewViewModel: ObservableObject {
     /// The 1280 pixel grade with the border of the export; `nil` when no
     /// border is selected.
     @Published private(set) var framedImage: CGImage?
+    /// A transient visible-crop render for the current settled zoom. The base
+    /// preview remains visible whenever this is nil or being rendered.
+    @Published private(set) var detail: RenderedPreviewDetail?
+    @Published private(set) var detailErrorMessage: String?
     @Published private(set) var backendName: String?
     @Published private(set) var errorMessage: String?
     @Published private(set) var look: StockCatalog.Look
@@ -75,6 +84,7 @@ final class PreviewViewModel: ObservableObject {
     @Published private(set) var inputStatus: String?
 
     var isRAWPhoto: Bool { photoKind?.isRAW == true }
+    var sourceSize: PreviewSize? { preparedPhoto?.sourceSize }
 
     // MARK: - The export
 
@@ -90,6 +100,9 @@ final class PreviewViewModel: ObservableObject {
     private var preparedPhoto: PreparedPhoto?
     private var loadTask: Task<Void, Never>?
     private var renderTask: Task<Void, Never>?
+    private var renderedRequest: PreviewRenderRequest?
+    private var detailTask: Task<Void, Never>?
+    private var detailGeneration: UInt64 = 0
     private var advancedRefreshTask: Task<Void, Never>?
     private var exportTask: Task<Void, Never>?
     private var exportCancellation: ExportCancellation?
@@ -153,6 +166,8 @@ final class PreviewViewModel: ObservableObject {
         renderTask?.cancel()
         loadTask = nil
         renderTask = nil
+        renderedRequest = nil
+        invalidateDetail()
         // The session's documented new-photo policy resets WB and colour-space
         // settings, preventing a processed photo from inheriting RAW-only WB.
         session.photoDidChange(resetInputSettings: true)
@@ -292,6 +307,8 @@ final class PreviewViewModel: ObservableObject {
     private func renderDidInvalidate() {
         renderTask?.cancel()
         renderTask = nil
+        renderedRequest = nil
+        invalidateDetail()
         errorMessage = nil
         if preparedPhoto != nil {
             // This covers both the debounce interval and the actual render.
@@ -337,6 +354,7 @@ final class PreviewViewModel: ObservableObject {
                 photoKind = accepted.0.kind
                 inputStatus = accepted.0.inputStatus
                 gradedImage = accepted.1.image
+                renderedRequest = request
                 backendName = accepted.1.backendName
                 errorMessage = nil
                 activity = .idle
@@ -362,6 +380,7 @@ final class PreviewViewModel: ObservableObject {
     func selectBorder(style: BorderStyle) {
         guard style != exportBorderStyle else { return }
         exportBorderStyle = style
+        invalidateDetail()
         applyBorderPreview()
     }
 
@@ -395,6 +414,83 @@ final class PreviewViewModel: ObservableObject {
             framedImage = nil
             errorMessage = error.localizedDescription
         }
+    }
+
+    // MARK: - Zoom detail
+
+    /// Invalidates the debounce/render as soon as a zoom gesture changes. The
+    /// 1280 px image remains on screen until a new crop has been accepted.
+    func zoomDidChange() {
+        invalidateDetail()
+    }
+
+    /// Debounces the end of a pinch, pan, double tap or viewport change by
+    /// 300 ms. Crop work runs off the main actor and is accepted only if both
+    /// the preview generation and zoom generation are still current.
+    func zoomDidSettle(_ plan: PreviewZoomDetailPlan?) {
+        invalidateDetail()
+        guard let plan,
+              plan.transform.scale >= PreviewZoomGeometry.detailThresholdScale,
+              exportBorderStyle == .none,
+              let photo = preparedPhoto,
+              let gradedImage,
+              plan.imageSize == PreviewSize(
+                width: gradedImage.width, height: gradedImage.height
+              ),
+              plan.sourceSize == photo.sourceSize,
+              let request = renderedRequest,
+              session.isCurrent(request.generation) else { return }
+
+        let generation = detailGeneration
+        let selection = selectionID
+        detailTask = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 300_000_000)
+                try Task.checkCancellation()
+                guard let self,
+                      generation == self.detailGeneration,
+                      selection == self.selectionID else { return }
+
+                let rendered = try await Task.detached(priority: .userInitiated) {
+                    let crop = try PhotoDecoder.decodeCrop(
+                        photo: photo,
+                        crop: plan.sourceCrop,
+                        targetSize: plan.targetSize,
+                        settings: request.inputSettings
+                    )
+                    let output = try PreviewRenderer.renderDetail(
+                        meteringPhoto: photo,
+                        crop: crop,
+                        request: request,
+                        plan: plan
+                    )
+                    return RenderedPreviewDetail(image: output.image, plan: plan)
+                }.value
+                try Task.checkCancellation()
+                guard generation == self.detailGeneration,
+                      selection == self.selectionID,
+                      self.session.isCurrent(request.generation) else { return }
+                self.detail = rendered
+                self.detailTask = nil
+            } catch {
+                guard let self,
+                      generation == self.detailGeneration,
+                      selection == self.selectionID,
+                      !Task.isCancelled,
+                      !(error is CancellationError) else { return }
+                self.detailErrorMessage =
+                    "Zoom detail is unavailable; showing the standard preview. \(error.localizedDescription)"
+                self.detailTask = nil
+            }
+        }
+    }
+
+    private func invalidateDetail() {
+        detailGeneration &+= 1
+        detailTask?.cancel()
+        detailTask = nil
+        detail = nil
+        detailErrorMessage = nil
     }
 
     /// Starts the full-resolution export.
