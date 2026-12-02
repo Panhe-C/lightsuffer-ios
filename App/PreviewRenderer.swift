@@ -54,12 +54,17 @@ enum PreviewRenderer {
         _ input: RGBImage,
         params: PipelineParams
     ) throws -> RenderedPreview {
+        // Mallett–Yuksel 2019 is implemented by FilmPipeline, not by the
+        // image-independent plan or Metal kernels. Select the CPU explicitly:
+        // trying Metal here would either throw from FilmRenderPlan.build or,
+        // worse, risk evaluating a hanatos2025 plan for the wrong method.
         // A Metal device alone is not enough: MetalBackend can return nil for
         // a missing command queue and can report a shader compilation error
-        // through initializationError.  Both cases select the CPU reference.
+        // through initializationError. Both cases also select the CPU.
         let backend: any FilmRenderBackend
         let backendName: String
-        if let device = MTLCreateSystemDefaultDevice(),
+        if FilmRenderPlan.supportsRGBToRawMethod(params.settings.rgbToRawMethod),
+           let device = MTLCreateSystemDefaultDevice(),
            let metal = MetalBackend(device: device),
            metal.initializationError == nil {
             backend = metal

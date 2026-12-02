@@ -118,9 +118,11 @@ enum ExportOrchestratorError: LocalizedError {
 
 /// The backend of the export.
 ///
-/// The Metal port of the engine is preferred; the CPU reference is used when
-/// there is no Metal device and as the last resort when the GPU cannot run a
-/// tile.
+/// The Metal port of the engine is preferred for methods implemented by the
+/// render plan. Mallett–Yuksel 2019 and unknown methods select the CPU before
+/// any plan is built; the CPU then either runs Mallett–Yuksel or rejects the
+/// unknown name. The CPU reference is also used when there is no Metal device
+/// and as the last resort when the GPU cannot run a tile.
 private final class ExportBackend {
     private var metal: MetalBackend?
     private var cpu: CPUBackend?
@@ -128,11 +130,14 @@ private final class ExportBackend {
     /// The name of the backend that renders the tiles.
     private(set) var name: String
 
-    init() {
+    init(params: PipelineParams) {
+        // Never let a CPU-only method enter FilmRenderPlan.build / Metal.
+        // Unknown methods take the same route and fail loudly in FilmPipeline.
         // A Metal device alone is not enough: MetalBackend can return nil for
         // a missing command queue and can report a shader compilation error
-        // through initializationError.  Both cases select the CPU reference.
-        if let device = MTLCreateSystemDefaultDevice(),
+        // through initializationError. Both cases select the CPU reference.
+        if FilmRenderPlan.supportsRGBToRawMethod(params.settings.rgbToRawMethod),
+           let device = MTLCreateSystemDefaultDevice(),
            let backend = MetalBackend(device: device),
            backend.initializationError == nil {
             metal = backend
@@ -255,7 +260,7 @@ enum ExportOrchestrator {
         )
         try cancellation.check()
 
-        let backend = ExportBackend()
+        let backend = ExportBackend(params: params)
         var stitched = ExportStitchedPixels(plan: plan, format: request.format)
 
         for (index, tile) in plan.tiles.enumerated() {

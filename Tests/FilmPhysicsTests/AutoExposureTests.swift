@@ -348,9 +348,10 @@ final class AutoExposureTests: XCTestCase {
         )
     }
 
-    /// FilmPipeline.init no longer rejects AE, while an unrelated unported
-    /// RGB-to-raw algorithm remains rejected.
-    func testInitAcceptsAutoExposureButStillRejectsMallett2019() throws {
+    /// FilmPipeline accepts both auto exposure and Mallett–Yuksel 2019. The
+    /// image-independent render plan remains hanatos2025-only, so it rejects
+    /// the Mallett pipeline instead of silently substituting its tc LUT.
+    func testInitAcceptsAutoExposureAndMallett2019ButRenderPlanRejectsIt() throws {
         let film = try ProfileLoader.load(stock: "kodak_portra_400")
         let printProfile = try ProfileLoader.load(stock: "kodak_portra_endura")
         let camera = CameraParams(autoExposure: true)
@@ -361,7 +362,12 @@ final class AutoExposureTests: XCTestCase {
         XCTAssertEqual(pipeline.params.camera.autoExposureMethod, "center_weighted")
 
         params.settings.rgbToRawMethod = "mallett2019"
-        XCTAssertThrowsError(try FilmPipeline(params: params))
+        let mallettPipeline = try FilmPipeline(params: params)
+        XCTAssertTrue(mallettPipeline.params.camera.autoExposure)
+        XCTAssertNil(mallettPipeline.tcLUT)
+        XCTAssertNotNil(mallettPipeline.mallett2019Upsampling)
+        XCTAssertThrowsError(try FilmRenderPlan.build(params: params))
+        XCTAssertThrowsError(try FilmRenderPlan(pipeline: mallettPipeline))
     }
 
     func testRenderPlanRejectsUnresolvedAutoExposure() throws {

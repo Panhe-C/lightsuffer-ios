@@ -3,8 +3,9 @@
 //  light suffer胶片 — iOS app
 //
 //  Access to the bundled upstream resources: the hanatos 2025 irradiance
-//  spectra table, the CIE 1931 2° colour matching functions, the standard
-//  illuminant spectra and the neutral print filter database.
+//  spectra table, the Mallett–Yuksel 2019 sRGB basis, the CIE 1931 2° colour
+//  matching functions, the standard illuminant spectra and the neutral print
+//  filter database.
 //
 //  film modeling powered by spektrafilm
 //  https://github.com/andreavolpato/spektrafilm
@@ -39,6 +40,7 @@ public enum ResourceError: Error, CustomStringConvertible {
 /// | File | Shape | Content |
 /// |---|---|---|
 /// | `spectral/irradiance_xy_tc.f16` | 192 × 192 × 81 (float16) | the hanatos 2025 irradiance spectra |
+/// | `spectral/mallett2019_basis_srgb.f64` | 81 × 3 (float64) | the Mallett–Yuksel 2019 sRGB basis spectra |
 /// | `spectral/cmfs_cie1931_2deg.f32` | 81 × 3 (float32) | the CIE 1931 2° colour matching functions |
 /// | `spectral/illuminants.f32` | 6 × 81 (float32) | TH-KG3, D55, D50, D65, T and K75P |
 /// | `filters/neutral_print_filters.json` | JSON | the neutral print filter database |
@@ -75,6 +77,7 @@ public enum Resources {
     private final class Storage {
         private let lock = NSLock()
         private var spectraCache: [Float]?
+        private var mallett2019BasisCache: [[Double]]?
         private var colourMatchingFunctionsCache: [[Double]]?
         private var illuminantsCache: [String: [Double]]?
         private var neutralPrintFiltersCache: [String: [String: [String: [Double]]]]?
@@ -86,6 +89,17 @@ public enum Resources {
             let decoded = try Resources.decodeSpectra()
             lock.lock()
             spectraCache = decoded
+            lock.unlock()
+            return decoded
+        }
+
+        func mallett2019Basis() throws -> [[Double]] {
+            lock.lock()
+            if let cached = mallett2019BasisCache { lock.unlock(); return cached }
+            lock.unlock()
+            let decoded = try Resources.decodeMallett2019Basis()
+            lock.lock()
+            mallett2019BasisCache = decoded
             lock.unlock()
             return decoded
         }
@@ -173,6 +187,28 @@ public enum Resources {
         return values
     }
 
+    /// Decodes a little-endian binary file of 64 bit floats.
+    private static func float64Data(named name: String) throws -> [Double] {
+        guard let url = url(named: name, extension: "f64") else {
+            throw ResourceError.notFound(name)
+        }
+        let data = try Data(contentsOf: url)
+        let count = data.count / 8
+        var values = [Double](repeating: 0, count: count)
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            let source = raw.bindMemory(to: UInt8.self)
+            for index in 0..<count {
+                let offset = index * 8
+                var bits = UInt64(0)
+                for byte in 0..<8 {
+                    bits |= UInt64(source[offset + byte]) << UInt64(byte * 8)
+                }
+                values[index] = Double(bitPattern: bits)
+            }
+        }
+        return values
+    }
+
     /// Decodes a little-endian binary file of 16 bit floats.
     private static func float16Data(named name: String) throws -> [Float] {
         guard let url = url(named: name, extension: "f16") else {
@@ -235,6 +271,39 @@ public enum Resources {
             )
         }
         return values
+    }
+
+    /// The Mallett–Yuksel 2019 sRGB basis, `[wavelength][RGB]`.
+    ///
+    /// Upstream reference: `MALLETT2019_BASIS` in
+    /// `spektrafilm.utils.spectral_upsampling`, i.e.
+    /// `colour.recovery.MSDS_BASIS_FUNCTIONS_sRGB_MALLETT2019` aligned to the
+    /// engine's 380…780 nm / 5 nm spectral shape. The packed float64 values
+    /// are identical to that aligned upstream table. Source data: copyright
+    /// 2013 Colour Developers, BSD-3-Clause (see `NOTICE` and
+    /// `COLOUR_SCIENCE_LICENSE.txt`). Method: Ian Mallett and Cem Yuksel,
+    /// "Spectral Primary Decomposition for Rendering with sRGB Reflectance"
+    /// (2019), https://doi.org/10.2312/SR.20191216.
+    public static func mallett2019Basis() throws -> [[Double]] {
+        try storage.mallett2019Basis()
+    }
+
+    /// Decodes the Mallett–Yuksel 2019 sRGB basis.
+    private static func decodeMallett2019Basis() throws -> [[Double]] {
+        let values = try float64Data(named: "mallett2019_basis_srgb")
+        guard values.count == wavelengthCount * 3 else {
+            throw ResourceError.invalidShape(
+                "the Mallett 2019 basis holds \(values.count) values, expected "
+                    + "\(wavelengthCount * 3)"
+            )
+        }
+        return (0..<wavelengthCount).map { wavelength in
+            [
+                values[wavelength * 3],
+                values[wavelength * 3 + 1],
+                values[wavelength * 3 + 2],
+            ]
+        }
     }
 
     /// The CIE 1931 2° colour matching functions, `[wavelength][XYZ]`.

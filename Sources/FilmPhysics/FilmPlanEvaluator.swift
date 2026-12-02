@@ -74,6 +74,12 @@ public enum FilmPlanEvaluator {
         plan: FilmRenderPlan,
         rgbIn: RGBImage
     ) throws -> FilmPlanTaps {
+        guard FilmRenderPlan.supportsRGBToRawMethod(plan.params.settings.rgbToRawMethod) else {
+            throw PipelineError.invalidInputs(
+                "the plan evaluator supports only 'hanatos2025'; use FilmPipeline for "
+                    + "'\(plan.params.settings.rgbToRawMethod)'"
+            )
+        }
         guard !plan.params.camera.autoExposure else {
             throw PipelineError.invalidInputs("the render plan contains unresolved auto exposure")
         }
@@ -275,7 +281,8 @@ public enum FilmPlanEvaluator {
     /// This is the hanatos 2025 upsampling of the upstream engine: the RGB
     /// triplet is turned into a chromaticity, the chromaticity is looked up in
     /// the tc table with the cubic kernel of the upstream, and the response
-    /// is scaled by the luminance of the pixel.
+    /// is scaled by the luminance of the pixel. Plans for other methods are
+    /// rejected by `FilmRenderPlan` and by `evaluate` before reaching here.
     public static func spectralUpsample(plan: FilmRenderPlan, rgb: [Double]) -> [Double] {
         let pixels = rgb.count / 3
         var raw = [Double](repeating: 0, count: pixels * 3)

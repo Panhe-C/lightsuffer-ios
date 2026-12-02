@@ -56,10 +56,10 @@ The tests cover the empty state and picker button, a completed injected-image
 preview, a film change and re-render, double-tap zoom and long-press compare,
 the Adjustments and advanced sheets, the film strip, and a TIFF **Share** export
 with dismissal of the system activity sheet.  They never tap the Photos export
-button and therefore do not request Photos authorization.  The normal backend
-selection is unchanged: simulator Metal is used when its device and shaders
-initialize, otherwise the existing CPU reference is used.  No test-only grain
-sampler or numerical threshold is introduced.
+button and therefore do not request Photos authorization.  The default hanatos2025 backend selection is unchanged: simulator Metal is
+used when its device and shaders initialize, otherwise the existing CPU
+reference is used. A Mallett2019 request always selects the CPU reference.
+No test-only grain sampler or numerical threshold is introduced.
 
 For deterministic launches without the Photos picker, the test target supplies
 the launch argument `-UITestImage`.  Only that argument activates the bundled
@@ -104,11 +104,15 @@ large-photo export memory remain unverified here.
    generation; only the newest completed render can be published. WB / input
    colour changes also re-decode the retained original bytes before rendering.
    The injected session scheduler is tested on Linux without sleeps.
-6. The app creates `MetalBackend(device:)` from
-   `MTLCreateSystemDefaultDevice()`.  A missing device, a failable initializer
+6. For `hanatos2025`, the app creates `MetalBackend(device:)` from
+   `MTLCreateSystemDefaultDevice()`. A missing device, a failable initializer
    result, or a non-nil `initializationError` selects `CPUBackend` instead.
-   Backend creation and rendering happen off the main actor.  A render error is
-   shown in the view rather than crashing the app.
+   `FilmRenderPlan.supportsRGBToRawMethod` is checked **before** Metal device
+   creation: `mallett2019` always selects `CPUBackend`, and an unknown method
+   also takes that route so `FilmPipeline` can reject it loudly. Thus a
+   Mallett request never reaches `FilmRenderPlan.build` or accidentally runs
+   the hanatos2025 kernels. Backend creation and rendering happen off the main
+   actor. A render error is shown in the view rather than crashing the app.
 7. The encoded-sRGB output is clamped to display bytes and shown letterboxed above
    the compact bottom film strip.  Press/hold displays the original scaled photo;
    releasing restores the grade.
@@ -286,10 +290,12 @@ session, but clearing advanced overrides does not change the basic AE toggle.
 
 Nothing that the engine does not support is offered as if it worked:
 
+- the advanced **spectral upsampling** control offers `hanatos2025` and
+  `mallett2019`. Both are implemented by `FilmPipeline`; Mallett preview,
+  zoom-detail and export rendering use the CPU fallback because plans/Metal
+  implement hanatos2025 only;
 - the **viewer / workflow** group is shown disabled: these controls have no
   App implementation yet;
-- the **spectral upsampling** only offers `hanatos2025` (`mallett2019` is not
-  ported and the engine would throw);
 - the **input gamut compression** only offers `xy` (`oklch` is not ported: the
   engine would pass the input through unchanged);
 - the **output gamut compression** only offers `cam16ucs` and `off` (any other
@@ -505,10 +511,16 @@ pixel, the input, the read-back of the output and the CPU side copies).  A
 frame that fits both limits is rendered in **one pass**; a bigger frame is
 rendered with the overlapped tiles of the planner.
 
-The Metal port of the engine is preferred (`MetalBackend(device:)` with a
-device, a non-nil backend and no `initializationError`, the same rules as the
-preview).  The CPU reference is used when there is no Metal device, and as the
-last resort when the GPU cannot run a tile.
+The Metal port of the engine is preferred for `hanatos2025`
+(`MetalBackend(device:)` with a device, a non-nil backend and no
+`initializationError`, the same rules as the preview). `ExportBackend` receives
+the resolved parameters before it chooses a backend. When
+`FilmRenderPlan.supportsRGBToRawMethod` is false (`mallett2019`, or an unknown
+name that the CPU will reject), it creates `CPUBackend` immediately and never
+calls `FilmRenderPlan.build` / Metal. The CPU reference is also used when there
+is no Metal device, and as the last resort when the GPU cannot run a hanatos
+tile. All tiles of one export therefore use the requested method; there is no
+silent hanatos substitution.
 
 ### The cancellation
 
@@ -547,9 +559,12 @@ real `PipelineParams` field, the unported paths are listed and never applied),
 the inventory, the defaults of a fresh session, the apply order, the reset and
 the guards of the unported algorithms.
 They do **not** execute CIRAWFilter, ColorSync, Metal or SwiftUI and do not
-verify a real device. No preview ΔE or RAW colour accuracy has been measured on
-a device in this step, and the SwiftUI sheet of the advanced panel has not been
-exercised on a device either. The new pinch/pan/double-tap/compare composition,
+verify a real device. `Mallett2019Tests` validates the CPU engine against
+upstream on Linux, but the App's new backend-selection branches and SwiftUI
+choice control require macOS/iOS build and Simulator/device acceptance. No
+preview ΔE or RAW colour accuracy has been measured on a device in this step,
+and the SwiftUI sheet of the advanced panel has not been exercised on a device
+either. The new pinch/pan/double-tap/compare composition,
 Core Image crop orientation and zoom-detail overlay likewise require macOS/iOS
 build and device or Simulator acceptance; this Linux step verifies only their
 platform-neutral geometry.

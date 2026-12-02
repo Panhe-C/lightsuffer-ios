@@ -542,6 +542,12 @@ public final class MetalBackend: FilmRenderBackend {
         sampler: GrainSampler?,
         collectTaps: Bool
     ) throws -> MetalRenderTaps {
+        guard FilmRenderPlan.supportsRGBToRawMethod(plan.params.settings.rgbToRawMethod) else {
+            throw PipelineError.invalidInputs(
+                "Metal supports only 'hanatos2025'; use CPUBackend for "
+                    + "'\(plan.params.settings.rgbToRawMethod)'"
+            )
+        }
         guard !plan.params.camera.autoExposure else {
             throw PipelineError.invalidInputs("the render plan contains unresolved auto exposure")
         }

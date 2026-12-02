@@ -49,6 +49,12 @@ public enum FilmPlanEvaluatorFloat32 {
         plan: FilmRenderPlan,
         rgbIn: RGBImage
     ) throws -> FilmPlanTaps {
+        guard FilmRenderPlan.supportsRGBToRawMethod(plan.params.settings.rgbToRawMethod) else {
+            throw PipelineError.invalidInputs(
+                "the Float32 plan evaluator supports only 'hanatos2025'; use FilmPipeline for "
+                    + "'\(plan.params.settings.rgbToRawMethod)'"
+            )
+        }
         guard !plan.params.camera.autoExposure else {
             throw PipelineError.invalidInputs("the render plan contains unresolved auto exposure")
         }

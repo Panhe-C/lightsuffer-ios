@@ -194,13 +194,15 @@ final class Slice2ParityTests: XCTestCase {
             scanner: ScannerParams(unsharpMaskSigma: 0, unsharpMaskAmount: 0)
         )
         let pipeline = try FilmPipeline(params: params)
-        XCTAssertEqual(pipeline.tcLUT.size, size)
+        let tcLUT = try XCTUnwrap(pipeline.tcLUT)
+        XCTAssertNil(pipeline.mallett2019Upsampling)
+        XCTAssertEqual(tcLUT.size, size)
 
         var maximumRelativeError = 0.0
         var maximumAbsoluteError = 0.0
-        for index in 0..<min(count, pipeline.tcLUT.values.count) {
+        for index in 0..<min(count, tcLUT.values.count) {
             let expected = referenceValues[index]
-            let produced = pipeline.tcLUT.values[index]
+            let produced = tcLUT.values[index]
             let absolute = abs(expected - produced)
             maximumAbsoluteError = Swift.max(maximumAbsoluteError, absolute)
             let relative = absolute / Swift.max(abs(expected), 1e-12)

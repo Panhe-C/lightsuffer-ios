@@ -5,8 +5,11 @@ The Swift port (``Sources/FilmPhysics``) needs a few upstream data tables
 that are too big or too awkward to keep in JSON:
 
 * the *hanatos 2025* irradiance spectra lookup table
-  (``data/luts/spectral_upsampling/irradiance_xy_tc.npy``) — the spectral
-  upsampling table the whole camera stage is built on,
+  (``data/luts/spectral_upsampling/irradiance_xy_tc.npy``) — one of the two
+  spectral upsampling tables of the camera stage,
+* the *Mallett–Yuksel 2019* sRGB basis spectra, aligned by upstream to the
+  380…780 nm / 5 nm spectral shape (copyright 2013 Colour Developers,
+  BSD-3-Clause; see ``NOTICE`` and ``COLOUR_SCIENCE_LICENSE.txt``),
 * the CIE 1931 2° colour matching functions,
 * the standard illuminant spectra (TH-KG3, D55, D50, D65, T, K75P),
 * the neutral print filter database (``data/filters/neutral_print_filters.json``).
@@ -23,8 +26,8 @@ never modifies the upstream checkout.
 
 Binary layout
 -------------
-Every ``.f32`` / ``.f16`` file is a *flat* C-order array of little-endian
-floats.  The shape is documented in ``Sources/FilmPhysics/Resources/CHANGELOG.txt``
+Every ``.f32`` / ``.f16`` / ``.f64`` file is a *flat* C-order array of
+little-endian floats.  The shape is documented in ``Sources/FilmPhysics/Resources/CHANGELOG.txt``
 and repeated in the Swift loader (``Sources/FilmPhysics/Resources.swift``).
 
 Usage
@@ -56,6 +59,7 @@ except ImportError:  # pragma: no cover - import shim
 
 from spektrafilm.config import SPECTRAL_SHAPE, STANDARD_OBSERVER_CMFS  # noqa: E402
 from spektrafilm.model.illuminants import standard_illuminant  # noqa: E402
+from spektrafilm.utils.spectral_upsampling import MALLETT2019_BASIS  # noqa: E402
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_OUT = os.path.join(REPO_ROOT, "Sources", "FilmPhysics", "Resources")
@@ -109,6 +113,9 @@ ALL_STOCKS = FILM_STOCKS + PRINT_STOCKS
 #: The shape of the hanatos 2025 irradiance spectra table.
 SPECTRA_SHAPE = (192, 192, 81)
 
+#: The shape of the Mallett–Yuksel 2019 sRGB basis after upstream alignment.
+MALLETT2019_BASIS_SHAPE = (81, 3)
+
 
 def _upstream_root() -> str:
     """The root of the upstream ``spektrafilm`` package."""
@@ -138,6 +145,31 @@ def pack_spectra(out_dir: str) -> str:
         raise RuntimeError(f"unexpected spectra shape {data.shape}, expected {SPECTRA_SHAPE}")
     payload = np.ascontiguousarray(data.astype("<f2"))
     target = os.path.join(out_dir, "spectral", "irradiance_xy_tc.f16")
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    payload.tofile(target)
+    return target
+
+
+def pack_mallett2019_basis(out_dir: str) -> str:
+    """Pack the aligned Mallett–Yuksel 2019 sRGB basis (81 x 3, float64).
+
+    ``MALLETT2019_BASIS`` is upstream's
+    ``colour.recovery.MSDS_BASIS_FUNCTIONS_sRGB_MALLETT2019.copy().align(
+    SPECTRAL_SHAPE)``. The colour-science source table is copyright 2013
+    Colour Developers and licensed BSD-3-Clause. It implements the basis of
+    Ian Mallett and Cem Yuksel, "Spectral Primary Decomposition for Rendering
+    with sRGB Reflectance" (2019), https://doi.org/10.2312/SR.20191216.
+    Keeping its float64 values (rather than rounding the small table to
+    float32) makes this resource bit-identical to the data used by
+    ``rgb_to_raw_mallett2019``.
+    """
+    payload = np.ascontiguousarray(np.asarray(MALLETT2019_BASIS[:], dtype="<f8"))
+    if payload.shape != MALLETT2019_BASIS_SHAPE:
+        raise RuntimeError(
+            f"unexpected Mallett 2019 basis shape {payload.shape}, "
+            f"expected {MALLETT2019_BASIS_SHAPE}"
+        )
+    target = os.path.join(out_dir, "spectral", "mallett2019_basis_srgb.f64")
     os.makedirs(os.path.dirname(target), exist_ok=True)
     payload.tofile(target)
     return target
@@ -225,6 +257,7 @@ def main(argv=None) -> int:
           f"({len(SPECTRAL_SHAPE.wavelengths)} samples)")
     written = [
         pack_spectra(out_dir),
+        pack_mallett2019_basis(out_dir),
         pack_cmfs(out_dir),
         pack_illuminants(out_dir),
         pack_neutral_print_filters(out_dir),
