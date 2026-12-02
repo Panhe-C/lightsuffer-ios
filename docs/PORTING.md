@@ -972,6 +972,110 @@ fast path (and its underflow), like the default of the CPU reference; the
 exact mode is opt in (`PipelineParams.stochastic.grainSampler`, or the
 `sampler` argument of the render of the Metal backend).
 
+#### Fast versus exact: law-centred statistical parity
+
+`FastGrainParityTests` supplements the upstream-fixture gate above with a
+direct comparison of the two sampler modes. It does **not** assert that the
+fast and exact laws are identical: the rounded-normal approximations and the
+fast-inversion underflow are real model differences. Instead, the test
+constructs the corresponding discrete laws independently of either sampler
+and subtracts their theoretical mean, variance and Kolmogorov–Smirnov (KS)
+differences before applying the statistical bounds. Where the fast branch is
+exact, those expected differences are exactly zero. No generated observation
+is discarded, every field is checked for finiteness, and the profile curves
+used by these tests are rejected if any required value is non-finite. The
+default remains `.fast`; `testDefaultGrainSamplerRemainsFast` guards it.
+
+The raw-sampler family covers both Poisson branches and all three binomial
+branches:
+
+| Case | Fast law | Exact law | Fast / exact sample counts |
+|---|---|---|---|
+| Poisson, λ = 0.2 | Knuth product | Poisson(0.2) | 40,000 / 40,000 |
+| Poisson, λ = 30 and 137 | rounded N(λ, √λ), clamped at zero | Poisson(λ) | 40,000 / 40,000 each |
+| binomial, n = 12, p = 0.2 | direct simulation | Binomial(12, 0.2) | 40,000 / 40,000 |
+| binomial, n = 40, p = 0.3 | inversion without underflow | Binomial(40, 0.3) | 40,000 / 40,000 |
+| binomial, n = 400, p = 0.73 | rounded normal, clamped to [0, 400] | Binomial(400, 0.73) | 40,000 / 40,000 |
+| binomial, n = 3768, p = 0.99828 | point mass at 3768 (the underflow) | Binomial(3768, 0.99828) | 768 / 20,000 |
+
+The smaller fast underflow sample is sufficient because that branch is a
+point mass; it also avoids 40,000 debug walks through 3,768 trials. The
+underflow's large deviation is reported, not accepted under a zero-difference
+null.
+
+The field-level checks use Portra 400 at five density levels:
+
+* an exact-regime 32 × 32 field, four seeds and 4,096 values per channel and
+  level, in both the three-emulsion-layer model and the single-layer model
+  with `nSubLayers = 3`; mean, population variance, KS and lag-1/lag-2 ACF
+  have zero model difference;
+* stock-default 5 µm particles on 32 × 32 fields, three seeds and 3,072
+  values for every density/channel/sublayer combination; the reference law
+  includes rounded-normal branches and complete or partial underflow mixtures
+  where applicable;
+* the stock dye-cloud/final blur on 24 × 24 fields, twelve paired field
+  realisations at three densities. The six ACF comparisons use an empirical
+  paired Student-t standard error with 11 degrees of freedom and Bonferroni
+  per-test α = 0.01/6. Microstructure is disabled in this spatial check so
+  that the shared deterministic blur is isolated.
+
+For means, the bound is five standard errors, using both sample variances.
+For the population sample variance `V_n`, the five-standard-error scale uses
+the fourth-moment identity
+
+```text
+Var(V_n) = (n-1)² μ₄ / n³ - (n-1)(n-3) σ⁴ / n³.
+```
+
+For distributions, let `D` be the KS distance between the independently
+tabulated fast and exact laws and let `D̂` be the two-sample statistic. With
+`alpha = 2 Φ(-5) = 5.733e-7`, Massart's DKW bound is spent equally on the two
+empirical CDFs and the triangle inequality gives
+
+```text
+|D̂ - D| ≤ sqrt(log(4/alpha)/2) · (1/sqrt(n_fast) + 1/sqrt(n_exact)).
+```
+
+This is a distribution-free finite-sample bound, not a tolerance fitted to
+the output. The pre-existing upstream gate is untouched, including
+`k = 7.8362`; these new tests use their separately derived 5-SE/DKW bounds
+rather than replacing or loosening that gate.
+
+The Linux run on 2026-12-03 passed all five tests in 11.31 s. Representative
+raw-sampler measurements (all differences are fast minus exact; `model` is
+the independently calculated value) were:
+
+| Case | Mean Δ / model | Variance Δ / model | Observed KS / model |
+|---|---|---|---|
+| Poisson(0.2), exact branch | +0.000175 / 0 | −0.000145669 / 0 | 0.000350 / 0 |
+| Poisson(30), normal branch | −0.023950 / +1.9454e-8 | +0.00359259 / +0.08333004 | 0.008875 / 0.01208475 |
+| Poisson(137), normal branch | +0.060050 / −8.53e-14 | −0.02180601 / +0.08333125 | 0.008900 / 0.00567502 |
+| Binomial(12, 0.2), direct | +0.006275 / 0 | −0.00652476 / 0 | 0.002250 / 0 |
+| Binomial(40, 0.3), inversion | +0.017225 / 0 | +0.09376763 / 0 | 0.005125 / 0 |
+| Binomial(400, 0.73), normal | −0.071800 / −1.14e-13 | −0.24402314 / +0.08333125 | 0.007525 / 0.00344039 |
+| Binomial(3768, 0.99828), underflow | **+6.478800 / +6.480960** | **−6.46095056 / −6.46948926** | **0.998500 / 0.99847619** |
+
+The largest standardised moment residual in the raw family was 0.229 (bound
+1 in units of its five-SE tolerance); across the field-level moment checks it
+was 0.423. A dense partial-underflow stock layer (level 0.75, layer 1,
+channel 2) measured mean Δ = 0.01747029 against model 0.01907741 and KS =
+0.18001302 against model 0.18711073, again preserving rather than hiding the
+approximation. The blurred-field mean ACF differences ranged from −0.00750
+to +0.01291; every one remained inside its paired Student-t bound.
+
+`MetalFastGrainParityTests` repeats the seven raw cases on the **actual**
+`filmPoisson`, `filmPoissonExact`, `filmBinomial` and `filmBinomialExact`
+shader functions, with the same sample counts, model laws and 5-SE/DKW
+bounds. Test-only entry points are appended to the production MSL source; no
+GPU sampler is reimplemented in the test. Float32 input parameters are
+converted back to Double before constructing the reference laws. Each command
+has a 15 s bounded wait and the test has a 60 s elapsed-time limit. It skips
+only when no Metal device or command queue exists; a shader compilation
+failure is a test failure. This GPU test is **macOS-CI-only and has not been
+compiled or executed on a Metal device in this Linux run**. Linux parses the
+Swift source and builds the test target with its `#if canImport(Metal)` body
+excluded; neither is evidence of GPU correctness.
+
 ---
 
 ## 4. Values that are still not computed by the port (TODO list)
@@ -1285,6 +1389,7 @@ Other measured quantities:
 | `Tests/FilmPhysicsTests/PrintCurvesMorphTests.swift` | All eight print media x twelve chemistry cases against upstream curves, pipeline taps and both plan evaluators, default identity, direct-scan bypass, black/white reference independence, exhaustion invariants and invalid-input rejection. |
 | `Tests/FilmPhysicsTests/SpatialParityTests.swift` | The parity of the ten spatial effect cases of the slice 5 (the halation, the highlight boost, the DIR coupler diffusion, the diffusion filters, the lens blurs and the unsharp mask) and the parity of the image space helpers (the FIR and the IIR Gaussian, the exponential filter and the `reflect` boundary). |
 | `Tests/FilmPhysicsTests/GrainStatisticsTests.swift` | The statistical validation of the grain of the negative against the two upstream references (the fast kernels and the exact SciPy generators), the validation of the **exact** samplers of the port against the default upstream path (no allowance), the determinism of the seed, the timing of the grain of a 1024 × 1024 image and the invariance of the grain off path. |
+| `Tests/FilmPhysicsTests/FastGrainParityTests.swift` | Law-centred fast-versus-exact parity: every raw sampler branch, full grain fields in the exact regime, every stock density/channel/sublayer (including normal approximations and partial/complete underflow), lag-1/lag-2 spatial statistics and the unchanged `.fast` default. |
 | `Tests/FilmPhysicsTests/GlareStatisticsTests.swift` | The statistical validation of the glare of the print against the upstream, the determinism of the seed and the absence of glare on a directly scanned film. |
 | `Tests/FilmPhysicsTests/StatisticsSupportTests.swift` | The numerics of the statistical gate (the Student t distribution, the critical value `k`, the resolution floor of the fixture and the size of the family of comparisons). |
 | `Tests/FilmPhysicsTests/ProfileLoaderTests.swift` | The profile loader against the digested fixture data, the `NaN` handling, the parameter digest, the DIR coupler matrix and the curves before the couplers. |
@@ -1297,6 +1402,7 @@ Other measured quantities:
 | `Tests/FilmPhysicsTests/ExactSamplerTests.swift` | The unit tests of the exact samplers of the grain: the moments of the exact Poisson and of the exact binomial, the reproducibility of the counter based exact sampler and the underflow of the upstream fast inversion. |
 | `Tests/FilmPhysicsMetalTests/MetalParityTests.swift` | The parity of the GPU against the CPU reference (the slice 2, the 42-look every-film catalogue sweep of §7.7, the spatial cases of the slice 5, the statistical gate of the grain) and the timing of a 1024 × 1024 image. macOS only. |
 | `Tests/FilmPhysicsMetalTests/MetalExactGrainTests.swift` | The exact grain of the GPU against the counter based exact CPU reference and against the upstream default path, both with the existing `k = 7.8362` gate and no allowance. macOS only. |
+| `Tests/FilmPhysicsMetalTests/MetalFastGrainParityTests.swift` | The seven raw fast/exact sampler cases executed through the real shader functions, with the CPU test's sample counts and law-centred 5-SE/DKW bounds. macOS Metal CI only. |
 | `Tests/FilmPhysicsMetalTests/MetalAvailabilityTests.swift` | The fallback of the Metal test target on the platforms that have no Metal (the test skips). |
 
 ```

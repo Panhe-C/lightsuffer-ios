@@ -294,6 +294,7 @@ validates the ported slices against the reference fixtures:
   tolerance** of its own. Measured: max |z| = 3.80 (the grain against the
   upstream fast samplers) and 3.51 (the glare); the grain of a 1024 × 1024
   image takes 0.92 s in the release build.
+* `FastGrainParityTests` — fast-versus-exact raw-sampler, full-field, per-layer and spatial parity against independently tabulated laws (5-SE and finite-sample DKW bounds, with the documented normal-approximation and underflow deltas preserved); `MetalFastGrainParityTests` repeats the raw cases through the real shaders on macOS Metal CI only.
 * `FilmPlanEvaluatorTests` — the **render plan** (the precomputed data the
   GPU receives) reproduces the CPU pipeline tap by tap: the plan evaluator
   (in `Double`) is within 2.8e-7 on the density taps and 6.4e-6 of ΔE2000 on
