@@ -20,7 +20,13 @@ struct ContentView: View {
 
     private var shareSheetBinding: Binding<ExportShareItem?> {
         Binding(
-            get: { model.shareItem },
+            get: {
+                // A share export can finish while Adjustments is open. Defer
+                // its sheet until both parameter panels are dismissed instead
+                // of asking an already-presenting view to show another sheet.
+                guard !showingAdjustments, !showingAdvanced else { return nil }
+                return model.shareItem
+            },
             set: { newValue in
                 if newValue == nil { model.dismissShare() }
             }
@@ -98,9 +104,6 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showingAdjustments) {
             adjustmentsSheet
-        }
-        .sheet(isPresented: $showingAdvanced) {
-            AdvancedParametersView(model: model)
         }
         .sheet(item: shareSheetBinding) { item in
             ExportShareSheet(fileURL: item.url)
@@ -498,7 +501,6 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            .accessibilityIdentifier("adjustments.sheet")
             .navigationTitle("Physical adjustments")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -509,6 +511,11 @@ struct ContentView: View {
                     .accessibilityIdentifier("adjustments.close")
                 }
             }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("adjustments.sheet")
+        .sheet(isPresented: $showingAdvanced) {
+            AdvancedParametersView(model: model)
         }
         .presentationDetents([.medium, .large])
     }

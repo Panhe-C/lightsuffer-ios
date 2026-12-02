@@ -40,7 +40,6 @@ struct AdvancedParametersView: View {
                     sectionView(section)
                 }
             }
-            .accessibilityIdentifier("advanced.panel")
             .navigationTitle("Advanced parameters")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -56,6 +55,8 @@ struct AdvancedParametersView: View {
             }
             .onAppear { model.refreshAdvancedParameters() }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("advanced.panel")
         .presentationDetents([.large])
     }
 

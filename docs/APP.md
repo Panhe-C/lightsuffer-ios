@@ -208,6 +208,17 @@ from the last section of the Adjustments sheet.  Nothing of it is on the main
 film-strip screen, and it does not replace the basic EV / grain / halation
 controls.
 
+The advanced `.sheet` is attached to the Adjustments sheet's own
+`NavigationStack`, not to `ContentView`: dismissing **Close** therefore returns
+to Adjustments instead of attempting a second presentation from the main view.
+Both `advanced.panel` and `adjustments.sheet` are identifiers on accessibility
+containers using `.accessibilityElement(children: .contain)`, rather than on a
+`Form`, so XCUITest can find them without hiding their toolbar buttons. If a
+share-only export finishes while either parameter sheet is open, its share item
+is retained and the activity sheet is deferred until both are closed. Linux
+validation of this fix is Swift parsing only; nested presentation and the
+accessibility tree require macOS/iOS Simulator CI, with no device run claimed.
+
 ### The catalog
 
 `LightSufferPreview.AdvancedParams.catalog` mirrors the upstream presentation
