@@ -7,12 +7,63 @@ import FilmPhysics
 import Foundation
 import FrameCore
 
-/// The two lossy still-image formats offered by the iOS exporter.
+/// The still-image formats offered by the iOS exporter.
+///
+/// Existing raw values are part of the persisted/request-schema contract.
+/// New cases must therefore be added without renaming JPEG or HEIC.
 public enum ExportFormat: String, CaseIterable, Codable, Hashable, Sendable {
     case jpeg
     case heic
+    case tiff
 
     public var displayName: String { rawValue.uppercased() }
+
+    /// The filename extension, without a leading dot.
+    public var fileExtension: String {
+        switch self {
+        case .jpeg: return "jpg"
+        case .heic: return "heic"
+        case .tiff: return "tiff"
+        }
+    }
+
+    /// The canonical Apple uniform type identifier. Keeping the string here
+    /// makes the request/share policy testable without UniformTypeIdentifiers.
+    public var uniformTypeIdentifier: String {
+        switch self {
+        case .jpeg: return "public.jpeg"
+        case .heic: return "public.heic"
+        case .tiff: return "public.tiff"
+        }
+    }
+
+    public var mimeType: String {
+        switch self {
+        case .jpeg: return "image/jpeg"
+        case .heic: return "image/heic"
+        case .tiff: return "image/tiff"
+        }
+    }
+
+    /// TIFF is written losslessly with LZW; JPEG and HEIC use the request's
+    /// explicit compression quality.
+    public var isLossless: Bool { self == .tiff }
+    public var usesLossyCompressionQuality: Bool { !isLossless }
+
+    /// The stitched output precision. JPEG/HEIC retain the established 8-bit
+    /// path; TIFF preserves the rendered floats at 16 bits per component.
+    public var bitDepth: ExportBitDepth {
+        switch self {
+        case .jpeg, .heic: return .eight
+        case .tiff: return .sixteen
+        }
+    }
+}
+
+/// Integer precision of one encoded-sRGB output component.
+public enum ExportBitDepth: Int, Equatable, Sendable {
+    case eight = 8
+    case sixteen = 16
 }
 
 /// Platform-neutral orientation and metadata policy for one encoded export.
@@ -115,6 +166,12 @@ public struct ExportRequest: @unchecked Sendable {
         self.borderStyle = borderStyle
         self.stockName = stockName ?? look.film.name
         self.sourceOrientation = (1...8).contains(sourceOrientation) ? sourceOrientation : 1
+    }
+
+    /// The Image I/O destination quality, or `nil` for a lossless format.
+    /// TIFF must not receive `kCGImageDestinationLossyCompressionQuality`.
+    public var encodingQuality: Double? {
+        format.usesLossyCompressionQuality ? quality : nil
     }
 
     /// Uses the exact same stock digest, advanced overrides, physical

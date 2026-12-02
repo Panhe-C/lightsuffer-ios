@@ -368,8 +368,9 @@ a second decode of the 1280 px input.
 actor.
 
 1. `ExportRequest` is an immutable snapshot of the look, the adjustments, the
-   border, the format (JPEG by default, HEIC on request), the quality (0.92),
-   the EXIF orientation and the input settings of the source.
+   border, the format (JPEG by default, with HEIC and TIFF available), the
+   lossy quality (0.92, ignored for TIFF), the EXIF orientation and the input
+   settings of the source.
    `pipelineParams()` reuses `PreviewLook.pipelineParams`, so the export is the
    **same** grade and input-space tagging as the preview, with the **fast**
    grain sampler (`GrainSampler.fast`).
@@ -385,21 +386,60 @@ actor.
    rendered with `ExportSpatialPolicy.parametersForTile` (which scales the film
    format of the tile so that the physical size of a pixel is the one of the
    full frame) and cropped back to its interior with `tile.cropX`/`tile.cropY`.
-   The tiles are stitched with `ExportImageBuffer` (the interleaved
-   `RGBRGB…` layout of `FilmPhysics.RGBImage` and its display bytes).
+   The tiles are stitched with `ExportImageBuffer` in the interleaved
+   `RGBRGB…` layout. JPEG/HEIC quantize to UInt8 as before; TIFF instead packs
+   the already encoded-sRGB tile floats to UInt16 before cropping/stitching.
 5. The stitched frame is framed by `FramedImageRenderer.renderFull`: the border
    only adds margins around the picture.  The picture is **never cropped and
    never resampled** to make room for a border.
-6. `ExportImageEncoder` writes a JPEG or a HEIC.  The pixels are already
+6. `ExportImageEncoder` writes JPEG, HEIC or TIFF. The pixels are already
    EXIF-upright, so every orientation tag is reset to **1** and the other
-   metadata groups (EXIF, GPS, IPTC, …) are carried through; only the
-   dimensions and the read-only container keys are regenerated.
-7. `PhotoLibraryWriter` saves the file in the photo library with the
-   **add-only** authorization (`PHAccessLevel.addOnly`,
-   `requestAuthorization(for: .addOnly)`, `PHAssetCreationRequest`).  The app
-   never asks for the read access of the library.  A refusal of the
-   authorization and a failure of the save are shown as an error; they never
-   crash the app.
+   metadata groups (EXIF, GPS, IPTC, …) are carried through for every format;
+   only the dimensions and the read-only container keys are regenerated. TIFF
+   uses `public.tiff`, the `.tiff` extension, `image/tiff`, and TIFF compression
+   tag **5 (LZW)**. It never receives
+   `kCGImageDestinationLossyCompressionQuality`.
+7. The encoded bytes are also written to an app-owned directory below
+   `FileManager.default.temporaryDirectory`, under a name such as
+   `LightSuffer-Kodak-Portra-400-20261202-143005.tiff`. Starting the next
+   export removes old files from that app-owned directory only.
+8. **Export** sends the actual encoded data to `PhotoLibraryWriter`, which saves
+   it with **add-only** authorization (`PHAccessLevel.addOnly`,
+   `requestAuthorization(for: .addOnly)`, `PHAssetCreationRequest`). The app
+   never asks for read access. TIFF is submitted as `public.tiff`; Photos
+   refusal/failure is shown as an error and never triggers a silent conversion.
+   **Share** instead skips Photos entirely and opens a
+   `UIActivityViewController` for the temporary file URL. It therefore needs no
+   Photos permission. Every successful destination also leaves a **Share
+   exported file** `ShareLink`, so a saved Photos export can be shared again
+   without rerendering or another authorization request.
+
+### TIFF precision and sharing
+
+TIFF is a **16-bit-per-component, encoded-sRGB RGBA** export, including when a
+border is selected: `CGImagePixels` creates a 16-bit sRGB CGImage and
+`FramedImageRenderer` chooses a matching 16-bit canvas rather than quantizing
+the grade through its 8-bit JPEG/HEIC canvas. The engine output already has the
+sRGB transfer function applied, so packing does not apply it a second time.
+Finite out-of-range components clamp at this output boundary and values round
+to the nearest UInt16. NaN and either infinity throw
+`SRGB16PixelBufferError.nonFiniteComponent`; no non-finite component is skipped,
+replaced or masked in this new path. JPEG and HEIC retain their existing 8-bit
+path and 0.92 lossy-quality policy.
+
+`ExportShareFile` supplies Linux-tested POSIX timestamp naming, path-safe film
+names, encoded-byte preservation and old-file cleanup. The actual activity
+controller receives a file URL—not a reconstructed UIImage—so the receiving app
+gets the encoded metadata, filename, extension and image type. The accessibility
+identifiers include `export.share`, `export.share.completed` and
+`export.format.tiff` (as well as the corresponding dynamic identifiers for the
+other formats).
+
+Linux tests verify these platform-neutral policies and the UInt16 crop/stitch
+and packing operations. They do **not** run Image I/O, verify a TIFF's encoded
+LZW/bit depth with a decoder, submit TIFF to Photos, build SwiftUI/UIKit, or
+exercise a real share sheet. Those Apple-only paths still require Xcode and
+device/Simulator acceptance.
 
 ### The device budget
 

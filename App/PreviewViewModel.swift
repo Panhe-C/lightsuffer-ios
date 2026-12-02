@@ -94,6 +94,11 @@ final class PreviewViewModel: ObservableObject {
     /// The look of the running export: an export keeps the snapshot it was
     /// started with, so a later change of the look does not modify it.
     @Published private(set) var exportSnapshotName: String?
+    /// The last completed temporary file. A normal Photos export can be shared
+    /// again without another render or another authorization request.
+    @Published private(set) var shareURL: URL?
+    /// Non-nil presents the activity controller for a share-only export.
+    @Published private(set) var shareItem: ExportShareItem?
 
     private let session: PreviewSession
     private var selectionID = 0
@@ -107,6 +112,7 @@ final class PreviewViewModel: ObservableObject {
     private var exportTask: Task<Void, Never>?
     private var exportCancellation: ExportCancellation?
     private var exportGeneration: UInt64 = 0
+    private var exportDestination: ExportDestination = .photoLibrary
 
     init() {
         let session = PreviewSession()
@@ -173,8 +179,13 @@ final class PreviewViewModel: ObservableObject {
         session.photoDidChange(resetInputSettings: true)
         inputSettings = session.inputSettings
 
-        // A new photo invalidates a running export.
+        // A new photo invalidates a running export and the previous photo's
+        // completed share action. Its temp bytes remain until the next export's
+        // documented cleanup, but can no longer be shared accidentally here.
         cancelExport()
+        shareURL = nil
+        shareItem = nil
+        exportState = .idle
 
         errorMessage = nil
         backendName = nil
@@ -499,7 +510,7 @@ final class PreviewViewModel: ObservableObject {
     /// settings, the border and the format of this moment: a later look change does
     /// not modify the file that is being written.  A newer export cancels the
     /// running one.
-    func startExport() {
+    func startExport(destination: ExportDestination = .photoLibrary) {
         guard let photo = preparedPhoto else { return }
         guard !isExportRunning else { return }
 
@@ -523,6 +534,9 @@ final class PreviewViewModel: ObservableObject {
         let generation = exportGeneration
         let cancellation = ExportCancellation()
         exportCancellation = cancellation
+        exportDestination = destination
+        shareURL = nil
+        shareItem = nil
         exportSnapshotName = look.name
         exportState = .running(ExportProgress(stage: .decoding, fractionCompleted: 0))
 
@@ -543,13 +557,18 @@ final class PreviewViewModel: ObservableObject {
                         photo: photo,
                         request: request,
                         progress: report,
-                        cancellation: cancellation
+                        cancellation: cancellation,
+                        destination: destination
                     )
                 }.value
                 try Task.checkCancellation()
                 guard generation == exportGeneration else { return }
                 exportCancellation = nil
                 exportSnapshotName = nil
+                shareURL = outcome.fileURL
+                if destination == .share {
+                    shareItem = ExportShareItem(url: outcome.fileURL)
+                }
                 exportState = .saved(summary(for: outcome))
             } catch {
                 guard generation == exportGeneration else { return }
@@ -562,6 +581,12 @@ final class PreviewViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Dismisses the activity controller without deleting the completed file;
+    /// its ShareLink remains available until the next export or photo selection.
+    func dismissShare() {
+        shareItem = nil
     }
 
     /// Cancels the running export.
@@ -597,18 +622,29 @@ final class PreviewViewModel: ObservableObject {
         case .encoding:
             return "Encoding…"
         case .saving:
-            return "Saving to the photo library…"
+            switch exportDestination {
+            case .photoLibrary:
+                return "Saving to the photo library…"
+            case .share:
+                return "Preparing the file to share…"
+            }
         }
     }
 
     private func summary(for outcome: ExportOutcome) -> String {
         let megabytes = Double(outcome.byteCount) / 1_048_576
-        return String(
-            format: "Saved to your photo library. %.1f MB, %d tile(s), %@ backend.",
+        let details = String(
+            format: "%.1f MB, %d tile(s), %@ backend.",
             megabytes,
             outcome.tileCount,
             outcome.backendName
         )
+        switch outcome.destination {
+        case .photoLibrary:
+            return "Saved to your photo library. \(details)"
+        case .share:
+            return "Ready to share. \(details)"
+        }
     }
 }
 

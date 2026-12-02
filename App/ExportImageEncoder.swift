@@ -31,9 +31,20 @@ enum ExportImageEncoder {
             from: sourceProperties,
             plan: metadataPlan
         )
-        // Both user-selectable formats are lossy. JPEG follows the
-        // mini-program default q=0.92; HEIC uses the same explicit quality.
-        properties[kCGImageDestinationLossyCompressionQuality] = request.quality
+        // JPEG and HEIC follow the mini-program default q=0.92. TIFF is
+        // lossless LZW and must not receive a lossy destination-quality key.
+        if let quality = request.encodingQuality {
+            properties[kCGImageDestinationLossyCompressionQuality] = quality
+        } else {
+            properties.removeValue(forKey: kCGImageDestinationLossyCompressionQuality)
+        }
+        if request.format == .tiff {
+            var tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+            // TIFF compression tag 5 is LZW. Image I/O reports an unsupported
+            // destination/encoding as an error; there is no fallback codec.
+            tiff[kCGImagePropertyTIFFCompression] = 5
+            properties[kCGImagePropertyTIFFDictionary] = tiff
+        }
         CGImageDestinationAddImage(destination, image, properties as CFDictionary)
         guard CGImageDestinationFinalize(destination) else {
             throw ExportImageEncoderError.cannotWrite(request.format)
@@ -46,6 +57,7 @@ enum ExportImageEncoder {
         switch format {
         case .jpeg: return UTType.jpeg.identifier
         case .heic: return UTType.heic.identifier
+        case .tiff: return UTType.tiff.identifier
         }
     }
 

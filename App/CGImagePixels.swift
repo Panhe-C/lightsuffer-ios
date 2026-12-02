@@ -159,4 +159,40 @@ enum CGImagePixels {
         }
         return image
     }
+
+    /// Creates the opaque, 16-bit-per-component sRGB image used by TIFF.
+    /// The components are already encoded sRGB, not linearized again here.
+    static func makeImage(from pixels: SRGB16PixelBuffer) throws -> CGImage {
+        guard let colourSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
+            throw CGImagePixelsError.linearSRGBUnavailable
+        }
+        let (bytesPerRow, overflow) = pixels.width.multipliedReportingOverflow(by: 8)
+        guard !overflow else { throw CGImagePixelsError.invalidDimensions }
+
+        // iOS and supported macOS targets are little-endian. Each UInt16 is
+        // stored in host order, so byteOrder16Little describes the RGBA data.
+        let providerData = pixels.rgbaComponents().withUnsafeBytes { Data($0) } as CFData
+        guard let provider = CGDataProvider(data: providerData) else {
+            throw CGImagePixelsError.imageCreationFailed
+        }
+        let bitmapInfo = CGBitmapInfo.byteOrder16Little.union(
+            CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        )
+        guard let image = CGImage(
+            width: pixels.width,
+            height: pixels.height,
+            bitsPerComponent: 16,
+            bitsPerPixel: 64,
+            bytesPerRow: bytesPerRow,
+            space: colourSpace,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        ) else {
+            throw CGImagePixelsError.imageCreationFailed
+        }
+        return image
+    }
 }

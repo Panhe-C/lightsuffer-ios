@@ -18,6 +18,15 @@ struct ContentView: View {
     @State private var panStart: PreviewZoomTransform?
     @State private var activeZoomGesture: ActivePreviewZoomGesture?
 
+    private var shareSheetBinding: Binding<ExportShareItem?> {
+        Binding(
+            get: { model.shareItem },
+            set: { newValue in
+                if newValue == nil { model.dismissShare() }
+            }
+        )
+    }
+
     private var displayedImage: CGImage? {
         if holdingOriginal {
             return model.originalImage
@@ -92,6 +101,9 @@ struct ContentView: View {
         .sheet(isPresented: $showingAdvanced) {
             AdvancedParametersView(model: model)
         }
+        .sheet(item: shareSheetBinding) { item in
+            ExportShareSheet(fileURL: item.url)
+        }
         .preferredColorScheme(.dark)
     }
 
@@ -143,9 +155,11 @@ struct ContentView: View {
         .background(.ultraThinMaterial)
     }
 
-    /// The compact export control: the border, the format and the button.
+    /// Border and format above two explicit destinations: Save to Photos and
+    /// Share. The latter never requests Photos authorization.
     private var exportControls: some View {
-        HStack(spacing: 10) {
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
             Menu {
                 ForEach(ExportRequest.offeredBorderStyles, id: \.self) { style in
                     Button {
@@ -177,6 +191,7 @@ struct ContentView: View {
                             Text(format.displayName)
                         }
                     }
+                    .accessibilityIdentifier("export.format.\(format.rawValue)")
                 }
             } label: {
                 Label(model.exportFormat.displayName, systemImage: "photo")
@@ -185,17 +200,32 @@ struct ContentView: View {
             .disabled(model.isExportRunning)
             .accessibilityIdentifier("export-format")
 
-            Spacer(minLength: 0)
-
-            Button {
-                model.startExport()
-            } label: {
-                Label("Export", systemImage: "square.and.arrow.up")
-                    .font(.callout.weight(.medium))
+                Spacer(minLength: 0)
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(!model.canExport)
-            .accessibilityIdentifier("export-button")
+
+            HStack(spacing: 10) {
+                Button {
+                    model.startExport()
+                } label: {
+                    Label("Export", systemImage: "square.and.arrow.down")
+                        .font(.callout.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!model.canExport)
+                .accessibilityIdentifier("export-button")
+
+                Button {
+                    model.startExport(destination: .share)
+                } label: {
+                    Label("Share", systemImage: "square.and.arrow.up")
+                        .font(.callout.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(!model.canExport)
+                .accessibilityIdentifier("export.share")
+            }
         }
     }
 
@@ -233,11 +263,20 @@ struct ContentView: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         case .saved(let summary):
-            Label(summary, systemImage: "checkmark.circle.fill")
-                .font(.footnote)
-                .foregroundStyle(.green)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(spacing: 7) {
+                Label(summary, systemImage: "checkmark.circle.fill")
+                    .font(.footnote)
+                    .foregroundStyle(.green)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let shareURL = model.shareURL {
+                    ShareLink(item: shareURL) {
+                        Label("Share exported file", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("export.share.completed")
+                }
+            }
         case .failed(let message):
             Label(message, systemImage: "exclamationmark.triangle.fill")
                 .font(.footnote)
