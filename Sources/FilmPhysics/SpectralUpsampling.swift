@@ -718,10 +718,12 @@ public struct Mallett2019SpectralUpsampling: Equatable, Sendable {
         for wavelength in 0..<wavelengths {
             let light = illuminant[wavelength]
             for input in 0..<3 {
-                let illuminatedBasis = basis[wavelength][input] * light
+                let illuminatedBasis: Double = basis[wavelength][input] * light
+                let matrixRow: Int = input * 3
                 for output in 0..<3 {
-                    matrix[input * 3 + output] += illuminatedBasis
-                        * sensitivity[wavelength][output]
+                    let matrixIndex: Int = matrixRow + output
+                    let sensitivityValue: Double = sensitivity[wavelength][output]
+                    matrix[matrixIndex] += illuminatedBasis * sensitivityValue
                 }
             }
             midgray += light * 0.184 * sensitivity[wavelength][1]
@@ -743,17 +745,19 @@ public struct Mallett2019SpectralUpsampling: Equatable, Sendable {
         var raw = [Double](repeating: 0, count: pixels * 3)
         let inputToSRGB = ColourScience.matrixRGBToRGB(from: colourspace, to: .sRGB)
         for pixel in 0..<pixels {
-            var input = Array(rgb[pixel * 3..<(pixel * 3 + 3)])
+            let pixelBase: Int = pixel * 3
+            var input: [Double] = Array(rgb[pixelBase..<(pixelBase + 3)])
             if applyCCTFDecoding {
                 input = input.map { colourspace.decode($0) }
             }
-            let linearSRGB = Matrix.multiply(inputToSRGB, input)
+            let linearSRGB: [Double] = Matrix.multiply(inputToSRGB, input)
             for output in 0..<3 {
-                var value = 0.0
+                var value: Double = 0.0
                 for component in 0..<3 {
-                    value += linearSRGB[component] * rgbToRaw[component * 3 + output]
+                    let coefficient: Double = rgbToRaw[component * 3 + output]
+                    value += linearSRGB[component] * coefficient
                 }
-                raw[pixel * 3 + output] = value / rawMidgrayGreen
+                raw[pixelBase + output] = value / rawMidgrayGreen
             }
         }
         return raw

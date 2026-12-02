@@ -297,13 +297,18 @@ public enum Resources {
                     + "\(wavelengthCount * 3)"
             )
         }
-        return (0..<wavelengthCount).map { wavelength in
-            [
-                values[wavelength * 3],
-                values[wavelength * 3 + 1],
-                values[wavelength * 3 + 2],
+        var basis: [[Double]] = []
+        basis.reserveCapacity(wavelengthCount)
+        for wavelength in 0..<wavelengthCount {
+            let base: Int = wavelength * 3
+            let row: [Double] = [
+                values[base],
+                values[base + 1],
+                values[base + 2],
             ]
+            basis.append(row)
         }
+        return basis
     }
 
     /// The CIE 1931 2° colour matching functions, `[wavelength][XYZ]`.
@@ -322,13 +327,18 @@ public enum Resources {
                     + "\(wavelengthCount * 3)"
             )
         }
-        return (0..<wavelengthCount).map { wavelength in
-            [
-                Double(values[wavelength * 3]),
-                Double(values[wavelength * 3 + 1]),
-                Double(values[wavelength * 3 + 2]),
+        var functions: [[Double]] = []
+        functions.reserveCapacity(wavelengthCount)
+        for wavelength in 0..<wavelengthCount {
+            let base: Int = wavelength * 3
+            let row: [Double] = [
+                Double(values[base]),
+                Double(values[base + 1]),
+                Double(values[base + 2]),
             ]
+            functions.append(row)
         }
+        return functions
     }
 
     /// The bundled illuminant spectra, keyed by label.
