@@ -100,10 +100,10 @@ jobs:
     name: macOS (the CPU reference and the iOS build)
     runs-on: macos-15
     # The cap of the job: the build of the tests (a few minutes) plus the
-    # three steps below (35 + 25 + 20 minutes).  It must be **larger** than
-    # the sum of the caps of the steps, or the cap of the job kills a step
-    # that is still running (which is what happened before).
-    timeout-minutes: 90
+    # four steps below (35 + 25 + 20 + 20 = 100 minutes).  It must be
+    # **larger** than the sum of the caps of the steps, or the cap of the job
+    # kills a step that is still running (which is what happened before).
+    timeout-minutes: 115
     env:
       NSUnbufferedIO: YES
     steps:
@@ -190,6 +190,61 @@ jobs:
             | while IFS= read -r l; do printf '%s %s\n' "$(date -u +%H:%M:%S)" "$l"; done \
             | tee app.log
 
+      - name: The UI smoke tests
+        if: always()
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # Regenerate when this always-run step follows an earlier failure.
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen generate --spec project.yml
+
+          DEVICE_SELECTION="$(xcrun simctl list devices available -j | python3 -c '
+          import json
+          import sys
+
+          payload = json.load(sys.stdin)
+          for runtime, devices in payload.get("devices", {}).items():
+              if "SimRuntime.iOS-" not in runtime:
+                  continue
+              for device in devices:
+                  if (device.get("isAvailable") and
+                          device.get("name", "").startswith("iPhone")):
+                      print("{}|{}".format(device["udid"], device["name"]))
+                      raise SystemExit(0)
+          raise SystemExit("No available iPhone Simulator was found")
+          ')"
+          IFS='|' read -r UDID DEVICE_NAME <<< "${DEVICE_SELECTION}"
+          printf 'UI test simulator: %s (id=%s)\n' "${DEVICE_NAME}" "${UDID}"
+
+          rm -rf ui-tests.xcresult
+          xcodebuild test \
+            -project LightSuffer.xcodeproj \
+            -scheme LightSuffer \
+            -destination "id=${UDID}" \
+            CODE_SIGNING_ALLOWED=NO \
+            -resultBundlePath ui-tests.xcresult 2>&1 \
+            | while IFS= read -r l; do printf '%s %s\n' "$(date -u +%H:%M:%S)" "$l"; done \
+            | tee ui-tests.log
+
+      - name: Archive the UI smoke-test result
+        if: failure()
+        run: |
+          if [ -d ui-tests.xcresult ]; then
+            rm -f ui-tests.xcresult.zip
+            ditto -c -k --keepParent ui-tests.xcresult ui-tests.xcresult.zip
+          else
+            echo 'No UI test result bundle was produced.'
+          fi
+
+      - name: Upload the UI smoke-test result
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-tests-xcresult
+          path: ui-tests.xcresult.zip
+          if-no-files-found: ignore
+
       - name: The logs of the iOS builds
         if: always()
         uses: actions/upload-artifact@v4
@@ -198,4 +253,5 @@ jobs:
           path: |
             ios.log
             app.log
+            ui-tests.log
           if-no-files-found: ignore

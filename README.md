@@ -135,6 +135,8 @@ App/                              the Xcode-only SwiftUI application target
   ExportShareSheet.swift          the file-based UIActivityViewController wrapper
   FramedImageRenderer.swift       the 8-bit or 16-bit border around the untouched picture
   ExportImageEncoder.swift        the JPEG / HEIC / 16-bit LZW TIFF writer and EXIF policy
+  Resources/UITestImage.jpg       the tiny sRGB source used only by -UITestImage launches
+UITests/                          the LightSufferUITests XCUITest target (macOS/iOS only)
 Sources/LightSufferPreview/       the platform-neutral helpers of the app shell
   PreviewGeometry.swift           the EXIF orientation and the preview sizes
   PreviewZoomGeometry.swift       aspect-fit zoom/pan and visible-source crop mapping
@@ -159,6 +161,7 @@ Tests/FilmPhysicsMetalTests/      the Metal test target (macOS only)
 tools/
   gen_fixtures.py                 regenerates the original slice reference fixtures
   gen_autoexposure_fixtures.py    regenerates the focused CPU auto-exposure fixtures
+  gen_ui_test_image.py            regenerates the tiny bundled UI smoke-test JPEG
   README.md                       how to regenerate them
 docs/PLAN.md                      project plan and decisions
 docs/PORTING.md                   upstream → Swift mapping, TODO list, measured errors
@@ -175,6 +178,33 @@ NOTICE                            attribution
 swift build        # build the FilmPhysics library
 swift test         # run the FilmPhysics test target
 ```
+
+### iOS UI smoke tests (macOS only)
+
+The XcodeGen project includes `LightSufferUITests` in the `LightSuffer` scheme.
+Run the smoke tests on an available iPhone Simulator, without code signing:
+
+```bash
+brew install xcodegen
+xcodegen generate --spec project.yml
+xcrun simctl list devices available
+UDID="paste-an-available-iPhone-UDID"
+xcodebuild test \
+  -project LightSuffer.xcodeproj \
+  -scheme LightSuffer \
+  -destination "id=${UDID}" \
+  CODE_SIGNING_ALLOWED=NO \
+  -resultBundlePath ui-tests.xcresult
+```
+
+The three fast test methods cover the empty state, bundled-image rendering,
+film selection, double-tap/long-press gestures, the parameter sheets, and TIFF
+sharing (never Photos authorization).  `-UITestImage` injects the 5.1 KB sRGB
+JPEG only for test launches; the decoder and Metal-with-CPU-fallback renderer
+are the production paths.  See [`docs/APP.md`](docs/APP.md#ui-smoke-tests-macos--ios-simulator)
+for coverage, the activity-sheet dismissal policy and image regeneration.
+Linux does not compile or run this target.  The new UI tests require macOS CI
+or a local Simulator run; no physical-device execution is claimed.
 
 On macOS the `FilmPhysicsMetalTests` target runs as well: it renders the
 slice 2, a **subset** of the slice 4 catalogue (four looks that cover

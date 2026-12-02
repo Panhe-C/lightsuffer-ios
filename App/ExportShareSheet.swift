@@ -15,8 +15,14 @@ struct ExportShareSheet: UIViewControllerRepresentable {
     let fileURL: URL
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+        let controller = UIActivityViewController(
+            activityItems: [fileURL], applicationActivities: nil
+        )
+        controller.view.accessibilityIdentifier = "export.share.sheet"
+        return controller
     }
 
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {
+        uiViewController.view.accessibilityIdentifier = "export.share.sheet"
+    }
 }

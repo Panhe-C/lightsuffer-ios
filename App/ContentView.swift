@@ -56,6 +56,7 @@ struct ContentView: View {
                     }
                     .foregroundStyle(.white)
                     .padding()
+                    .accessibilityIdentifier("empty-state")
                 }
 
                 if model.activity != .idle {
@@ -103,6 +104,7 @@ struct ContentView: View {
         }
         .sheet(item: shareSheetBinding) { item in
             ExportShareSheet(fileURL: item.url)
+                .accessibilityIdentifier("export.share.sheet")
         }
         .preferredColorScheme(.dark)
     }
@@ -227,6 +229,7 @@ struct ContentView: View {
                 .accessibilityIdentifier("export.share")
             }
         }
+        .accessibilityIdentifier("export.panel")
     }
 
     /// The progress of the export, and its cancel control.
@@ -307,6 +310,7 @@ struct ContentView: View {
                         }
                         .buttonStyle(.plain)
                         .id(film.stock)
+                        .accessibilityIdentifier("film.stock.\(film.stock)")
                         .accessibilityValue(selected ? "Selected" : "Not selected")
                         .accessibilityHint("Selects this film and its default print or scan")
                     }
@@ -314,6 +318,7 @@ struct ContentView: View {
                 .padding(.horizontal, 2)
             }
             .frame(height: 38)
+            .accessibilityIdentifier("film-picker")
             .onChange(of: model.look.film.stock) { _, stock in
                 withAnimation {
                     proxy.scrollTo(stock, anchor: .center)
@@ -493,6 +498,7 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .accessibilityIdentifier("adjustments.sheet")
             .navigationTitle("Physical adjustments")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -500,6 +506,7 @@ struct ContentView: View {
                     Button("Done") {
                         showingAdjustments = false
                     }
+                    .accessibilityIdentifier("adjustments.close")
                 }
             }
         }
@@ -586,7 +593,11 @@ struct ContentView: View {
                     .accessibilityLabel(
                         holdingOriginal ? "Original photo" : "Film-graded preview"
                     )
-                    .accessibilityValue("\(Int((zoomTransform.scale * 100).rounded())) percent zoom")
+                    .accessibilityValue(
+                        "\(holdingOriginal || model.gradedImage == nil ? "Original photo" : "Film grade") "
+                            + "\(model.activity == .idle ? "ready" : "rendering"), "
+                            + "\(Int((zoomTransform.scale * 100).rounded())) percent zoom"
+                    )
                     .accessibilityHint(
                         "Pinch to zoom up to eight times. Double-tap to toggle two times zoom and fit. Drag to pan while zoomed. Hold to compare with the original."
                     )

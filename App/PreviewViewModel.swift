@@ -5,6 +5,7 @@ import FrameCore
 import LightSufferPreview
 import PhotosUI
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct RenderedPreviewDetail: @unchecked Sendable {
     let image: CGImage
@@ -129,6 +130,8 @@ final class PreviewViewModel: ObservableObject {
                 self?.render(request)
             }
         }
+
+        loadBundledTestImageIfRequested()
     }
 
     var films: [StockDescriptor] { session.availableFilms }
@@ -166,8 +169,70 @@ final class PreviewViewModel: ObservableObject {
     }
 
     func select(_ item: PhotosPickerItem?) {
+        let currentSelection = beginPhotoSelection()
+        guard let item else {
+            activity = .idle
+            return
+        }
+        activity = .loading
+        let pickerTypeIdentifier = item.supportedContentTypes.first?.identifier
+        let decodeSettings = inputSettings
+
+        loadTask = Task {
+            do {
+                guard let data = try await item.loadTransferable(type: Data.self) else {
+                    throw PreviewSelectionError.emptyPhoto
+                }
+                try await decodePhoto(
+                    data: data,
+                    typeIdentifier: pickerTypeIdentifier,
+                    filename: nil,
+                    settings: decodeSettings,
+                    selection: currentSelection
+                )
+            } catch {
+                photoLoadDidFail(error, selection: currentSelection)
+            }
+        }
+    }
+
+    /// XCUITest launches bypass Photos with a known, tiny sRGB source. The
+    /// resource is inert during normal launches: no argument, no bundled read.
+    private func loadBundledTestImageIfRequested() {
+        guard ProcessInfo.processInfo.arguments.contains("-UITestImage") else { return }
+        do {
+            guard let url = Bundle.main.url(
+                forResource: "UITestImage", withExtension: "jpg"
+            ) else {
+                throw PreviewSelectionError.missingUITestImage
+            }
+            let data = try Data(contentsOf: url)
+            let currentSelection = beginPhotoSelection()
+            let decodeSettings = inputSettings
+            activity = .loading
+            loadTask = Task {
+                do {
+                    try await decodePhoto(
+                        data: data,
+                        typeIdentifier: UTType.jpeg.identifier,
+                        filename: url.lastPathComponent,
+                        settings: decodeSettings,
+                        selection: currentSelection
+                    )
+                } catch {
+                    photoLoadDidFail(error, selection: currentSelection)
+                }
+            }
+        } catch {
+            activity = .idle
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Invalidates all work belonging to the previous picker item or injected
+    /// test image, and resets the per-photo input policy exactly once.
+    private func beginPhotoSelection() -> Int {
         selectionID += 1
-        let currentSelection = selectionID
         loadTask?.cancel()
         renderTask?.cancel()
         loadTask = nil
@@ -195,48 +260,46 @@ final class PreviewViewModel: ObservableObject {
         framedImage = nil
         photoKind = nil
         inputStatus = nil
+        return selectionID
+    }
 
-        guard let item else {
-            activity = .idle
-            return
-        }
-        activity = .loading
-        let pickerTypeIdentifier = item.supportedContentTypes.first?.identifier
-        let decodeSettings = inputSettings
+    /// Shared picker/test-image decode and publication path. Decoding and the
+    /// subsequent physical render use the same session generation policy.
+    private func decodePhoto(
+        data: Data,
+        typeIdentifier: String?,
+        filename: String?,
+        settings: PhotoInputSettings,
+        selection currentSelection: Int
+    ) async throws {
+        try Task.checkCancellation()
+        let prepared = try await Task.detached(priority: .userInitiated) {
+            try PhotoDecoder.decode(
+                data: data,
+                typeIdentifier: typeIdentifier,
+                filename: filename,
+                settings: settings
+            )
+        }.value
+        try Task.checkCancellation()
+        guard currentSelection == selectionID else { return }
 
-        loadTask = Task {
-            do {
-                guard let data = try await item.loadTransferable(type: Data.self) else {
-                    throw PreviewSelectionError.emptyPhoto
-                }
-                try Task.checkCancellation()
+        preparedPhoto = prepared
+        originalImage = prepared.original
+        photoKind = prepared.kind
+        inputStatus = prepared.inputStatus
+        activity = .rendering
+        // Look changes made while decoding are already reflected in the
+        // session generation and in the request it will emit.
+        session.photoBecameReady()
+    }
 
-                let prepared = try await Task.detached(priority: .userInitiated) {
-                    try PhotoDecoder.decode(
-                        data: data,
-                        typeIdentifier: pickerTypeIdentifier,
-                        settings: decodeSettings
-                    )
-                }.value
-                try Task.checkCancellation()
-                guard currentSelection == selectionID else { return }
-
-                preparedPhoto = prepared
-                originalImage = prepared.original
-                photoKind = prepared.kind
-                inputStatus = prepared.inputStatus
-                activity = .rendering
-                // Look changes made while decoding are already reflected in
-                // the session generation and in the request it will emit.
-                session.photoBecameReady()
-            } catch {
-                guard currentSelection == selectionID,
-                      !Task.isCancelled,
-                      !(error is CancellationError) else { return }
-                activity = .idle
-                errorMessage = error.localizedDescription
-            }
-        }
+    private func photoLoadDidFail(_ error: Error, selection currentSelection: Int) {
+        guard currentSelection == selectionID,
+              !Task.isCancelled,
+              !(error is CancellationError) else { return }
+        activity = .idle
+        errorMessage = error.localizedDescription
     }
 
     private func performLookChange(_ change: () throws -> Void) {
@@ -650,8 +713,14 @@ final class PreviewViewModel: ObservableObject {
 
 private enum PreviewSelectionError: LocalizedError {
     case emptyPhoto
+    case missingUITestImage
 
     var errorDescription: String? {
-        "The selected photo did not provide any image data."
+        switch self {
+        case .emptyPhoto:
+            return "The selected photo did not provide any image data."
+        case .missingUITestImage:
+            return "The UI test image is missing from the app bundle."
+        }
     }
 }

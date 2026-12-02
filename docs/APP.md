@@ -22,12 +22,60 @@ xcodebuild -project LightSuffer.xcodeproj \
 ```
 
 Open `LightSuffer.xcodeproj` after generation to run the app.  The deployment
-target is iOS 17.  There are no app UI tests in this slice; the platform-neutral
-helper tests run through SwiftPM:
+target is iOS 17.  The platform-neutral helper tests run through SwiftPM:
 
 ```bash
 swift test --build-system native --filter LightSufferPreviewTests
 ```
+
+## UI smoke tests (macOS / iOS Simulator)
+
+`project.yml` also generates the `LightSufferUITests` XCUITest target and adds
+it to the `LightSuffer` scheme's Test action.  Generate the project, choose an
+available iPhone UDID, and run the same unsigned simulator test action as CI:
+
+```bash
+xcodegen generate --spec project.yml
+xcrun simctl list devices available
+UDID="paste-an-available-iPhone-UDID"
+xcodebuild test \
+  -project LightSuffer.xcodeproj \
+  -scheme LightSuffer \
+  -destination "id=${UDID}" \
+  CODE_SIGNING_ALLOWED=NO \
+  -resultBundlePath ui-tests.xcresult
+```
+
+Alternatively, open the generated project in Xcode, select an iPhone Simulator
+and use **Product → Test**.  An existing `ui-tests.xcresult` must be removed
+before repeating the command-line action.  CI queries
+`xcrun simctl list devices available -j`, selects the first available iPhone,
+prints its name and UDID, and uploads a zipped result bundle on failure.
+
+The tests cover the empty state and picker button, a completed injected-image
+preview, a film change and re-render, double-tap zoom and long-press compare,
+the Adjustments and advanced sheets, the film strip, and a TIFF **Share** export
+with dismissal of the system activity sheet.  They never tap the Photos export
+button and therefore do not request Photos authorization.  The normal backend
+selection is unchanged: simulator Metal is used when its device and shaders
+initialize, otherwise the existing CPU reference is used.  No test-only grain
+sampler or numerical threshold is introduced.
+
+For deterministic launches without the Photos picker, the test target supplies
+the launch argument `-UITestImage`.  Only that argument activates the bundled
+`App/Resources/UITestImage.jpg` (160 × 120, 5,221 bytes, embedded sRGB ICC
+profile); ordinary launches still show the empty state.  The injected bytes go
+through the same `PhotoDecoder`, `PreviewSession` and Metal/CPU renderer as a
+picked JPEG.  Regenerate the deliberately tiny source with Pillow:
+
+```bash
+python3 tools/gen_ui_test_image.py
+```
+
+These are XCUITests, not Linux tests: Linux cannot compile `App/`, `UITests/`,
+SwiftUI/UIKit or Metal.  Simulator CI coverage is not a physical-device run;
+device Metal behaviour, real Photos/share interactions, RAW colour accuracy and
+large-photo export memory remain unverified here.
 
 ## Preview path
 

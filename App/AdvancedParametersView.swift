@@ -40,11 +40,13 @@ struct AdvancedParametersView: View {
                     sectionView(section)
                 }
             }
+            .accessibilityIdentifier("advanced.panel")
             .navigationTitle("Advanced parameters")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }
+                        .accessibilityIdentifier("advanced.close")
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Reset all") { model.resetAdvancedOverrides() }
