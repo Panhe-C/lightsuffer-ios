@@ -38,7 +38,7 @@ private struct ExportStitchedPixels {
     var bytes: [UInt8]
     var words: [UInt16]
 
-    init(plan: ExportTilePlan, format: ExportFormat) {
+    init(plan: ExportPlan, format: ExportFormat) {
         width = plan.imageWidth
         height = plan.imageHeight
         bitDepth = format.bitDepth
