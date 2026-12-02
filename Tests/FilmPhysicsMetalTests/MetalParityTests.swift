@@ -102,15 +102,14 @@ final class MetalParityTests: XCTestCase {
         let image: RGBImage
     }
 
-    /// Dumps the stages around a non-finite output of the chemistry fixture
-    /// that repeatedly fails only on a real Metal device.
+    /// Dumps the stages around a non-finite Metal output.
     ///
-    /// The fixture case that fails is
+    /// The diagnostic was added for the chemistry fixture case
     /// `kodak_portra_400/kodak_portra_endura/combined/direct=False/black=True/white=True`
     /// (`rgbOut[0] = nan` on the Metal CI of the runs `46688099869` and of
-    /// the commit `4ab7694`), but the dump is not restricted to it: every
-    /// case of the fixture is watched, because a green run prints **nothing**
-    /// and a red run must name the first bad stage of whichever case fails.
+    /// the commit `4ab7694`).  The chemistry and catalogue sweeps both use
+    /// it: every case is watched, because a green run prints **nothing** and
+    /// a red run must name the first bad stage of whichever look fails.
     ///
     /// The render is the normal `collectTaps: true` plan entry point
     /// (`MetalBackend.render(_:plan:)`), so the dump sees exactly the
@@ -380,26 +379,50 @@ final class MetalParityTests: XCTestCase {
         }
     }
 
-    /// The GPU reproduces the CPU pipeline of a subset of the catalogue.
+    /// The GPU reproduces the CPU pipeline for every film of the catalogue.
     ///
-    /// The catalogue of the slice 4 holds the 148 looks of the engine; the
-    /// test runs a **subset** of them, because the Metal tests run on a CI
-    /// machine and the whole catalogue would double the duration of the
-    /// job.
+    /// The slice 4 fixture holds 148 canonical looks: 16 colour negatives on
+    /// eight print media and 20 direct scans.  This sweep runs **42** CPU/GPU
+    /// comparisons on its 6 × 6 image: each of the 20 films is printed on a
+    /// paper selected by `printMedia[filmIndex % 8]`, then scanned directly.
+    /// Portra 400 also retains the two paper pairings of the old four-look
+    /// sample.  Thus every film exercises both paths, every print medium is
+    /// covered, and every previously tested look remains covered.
+    /// The four printed slide looks marked † are additional CPU/GPU parity
+    /// cases, not extra looks of the canonical 148-look upstream fixture
+    /// (whose slides are direct-scan only).  The other 38 looks are canonical.
+    /// The remaining 110 canonical print combinations stay covered by the CPU
+    /// and plan-evaluator suites; this test does not claim all 148 on the GPU.
     ///
-    /// The subset covers **every family** of the catalogue:
-    ///
-    /// | The look | The family |
+    /// | Printed look | Direct-scan look |
     /// |---|---|
-    /// | `kodak_portra_400__kodak_portra_endura` | a negative film, the print path |
-    /// | `kodak_portra_400__kodak_2383` | a negative film, another paper |
-    /// | `kodak_portra_400__kodak_portra_endura__scan` | a negative film, the direct scan |
-    /// | `fujifilm_velvia_100__kodak_portra_endura__scan` | a slide (a positive film), the direct scan |
+    /// | `kodak_ektar_100__kodak_ultra_endura` | `kodak_ektar_100__kodak_portra_endura__scan` |
+    /// | `kodak_portra_160__kodak_endura_premier` | `kodak_portra_160__kodak_portra_endura__scan` |
+    /// | `kodak_portra_400__kodak_ektacolor_edge`, `kodak_portra_400__kodak_portra_endura`, `kodak_portra_400__kodak_2383` | `kodak_portra_400__kodak_portra_endura__scan` |
+    /// | `kodak_portra_800__kodak_supra_endura` | `kodak_portra_800__kodak_portra_endura__scan` |
+    /// | `kodak_portra_800_push1__kodak_portra_endura` | `kodak_portra_800_push1__kodak_portra_endura__scan` |
+    /// | `kodak_portra_800_push2__fujifilm_crystal_archive_typeii` | `kodak_portra_800_push2__kodak_portra_endura__scan` |
+    /// | `kodak_gold_200__kodak_2383` | `kodak_gold_200__kodak_portra_endura__scan` |
+    /// | `kodak_ultramax_400__kodak_2393` | `kodak_ultramax_400__kodak_portra_endura__scan` |
+    /// | `kodak_vision3_50d__kodak_ultra_endura` | `kodak_vision3_50d__kodak_portra_endura__scan` |
+    /// | `kodak_vision3_250d__kodak_endura_premier` | `kodak_vision3_250d__kodak_portra_endura__scan` |
+    /// | `kodak_verita_200d__kodak_ektacolor_edge` | `kodak_verita_200d__kodak_portra_endura__scan` |
+    /// | `kodak_vision3_200t__kodak_supra_endura` | `kodak_vision3_200t__kodak_portra_endura__scan` |
+    /// | `kodak_vision3_500t__kodak_portra_endura` | `kodak_vision3_500t__kodak_portra_endura__scan` |
+    /// | `fujifilm_pro_400h__fujifilm_crystal_archive_typeii` | `fujifilm_pro_400h__kodak_portra_endura__scan` |
+    /// | `fujifilm_c200__kodak_2383` | `fujifilm_c200__kodak_portra_endura__scan` |
+    /// | `fujifilm_xtra_400__kodak_2393` | `fujifilm_xtra_400__kodak_portra_endura__scan` |
+    /// | `kodak_ektachrome_100__kodak_ultra_endura` † | `kodak_ektachrome_100__kodak_portra_endura__scan` |
+    /// | `kodak_kodachrome_64__kodak_endura_premier` † | `kodak_kodachrome_64__kodak_portra_endura__scan` |
+    /// | `fujifilm_velvia_100__kodak_ektacolor_edge` † | `fujifilm_velvia_100__kodak_portra_endura__scan` |
+    /// | `fujifilm_provia_100f__kodak_supra_endura` † | `fujifilm_provia_100f__kodak_portra_endura__scan` |
     ///
-    /// The 144 looks that are not in the subset are **not** validated on
-    /// the GPU: they are validated on the CPU reference (the 148 looks of
-    /// `CatalogParityTests` and of `FilmPlanEvaluatorTests`), which
-    /// exercises the same plan (and therefore the same kernels).
+    /// Every look keeps the original catalogue gate (mean ΔE2000 < 0.5);
+    /// maximum ΔE2000 and elapsed milliseconds are diagnostics, not new gates.
+    /// Both outputs are checked for non-finite values.  An activity and an
+    /// error boundary per look ensure that one failure does not hide another.
+    /// These Metal executions run only on macOS with a Metal device; Linux
+    /// skips them and validates only the platform-independent CPU/plan code.
     func testTheGPUReproducesTheCPUChainOfTheCatalogue() throws {
         let start = Date()
         progress("METAL-PROGRESS testTheGPUReproducesTheCPUChainOfTheCatalogue start")
@@ -412,43 +435,119 @@ final class MetalParityTests: XCTestCase {
         let backend = try makeBackend()
         let fixture = try JSONValue.load(named: "slice4_catalog")
         let cases = try XCTUnwrap(fixture["cases"]?.arrayElements)
+        XCTAssertEqual(cases.count, 148, "the reference holds the whole catalogue")
+        let catalogueIDs = Set(cases.compactMap { $0["id"]?.string })
         let image = try XCTUnwrap(fixture["test_image"])
         let size = try XCTUnwrap(image["size"]?.doubles)
         let data = try XCTUnwrap(image["data"]?.flatDoubles)
         let input = RGBImage(width: Int(size[0]), height: Int(size[1]), data: data)
 
-        let subset = [
-            // A negative film, the print path.
+        struct Look {
+            let id: String
+            let film: String
+            let print: String
+            let scanFilm: Bool
+            let isCanonical: Bool
+        }
+
+        var looks: [Look] = []
+        for (index, film) in StockCatalog.films.enumerated() {
+            let paper = StockCatalog.printMedia[index % StockCatalog.printMedia.count].stock
+            var printMedia = [paper]
+            if film.stock == "kodak_portra_400" {
+                // Keep the two printed looks of the former four-look sample.
+                printMedia.append(contentsOf: ["kodak_portra_endura", "kodak_2383"])
+            }
+            for printStock in printMedia {
+                let printID = "\(film.stock)__\(printStock)"
+                looks.append(Look(
+                    id: printID,
+                    film: film.stock,
+                    print: printStock,
+                    scanFilm: false,
+                    isCanonical: catalogueIDs.contains(printID)
+                ))
+            }
+
+            // Every direct scan in the slice 4 fixture uses this placeholder
+            // print profile; the printing stage itself is bypassed.
+            let scanPrint = "kodak_portra_endura"
+            let scanID = "\(film.stock)__\(scanPrint)__scan"
+            looks.append(Look(
+                id: scanID,
+                film: film.stock,
+                print: scanPrint,
+                scanFilm: true,
+                isCanonical: catalogueIDs.contains(scanID)
+            ))
+        }
+
+        let printedLooks = looks.filter { !$0.scanFilm }
+        let directScans = looks.filter { $0.scanFilm }
+        XCTAssertEqual(looks.count, 42)
+        XCTAssertEqual(Set(looks.map(\.id)).count, 42)
+        XCTAssertEqual(Set(looks.map(\.film)).count, 20)
+        XCTAssertEqual(printedLooks.count, 22)
+        XCTAssertEqual(Set(printedLooks.map(\.film)).count, 20)
+        XCTAssertEqual(Set(printedLooks.map(\.print)).count, 8)
+        XCTAssertEqual(directScans.count, 20)
+        XCTAssertEqual(Set(directScans.map(\.film)).count, 20)
+        XCTAssertEqual(looks.filter { $0.isCanonical }.count, 38)
+        for look in looks {
+            let shouldBeCanonical = look.scanFilm
+                || StockCatalog.film(stock: look.film)?.isNegative == true
+            XCTAssertEqual(
+                look.isCanonical, shouldBeCanonical,
+                "\(look.id): canonical fixture coverage"
+            )
+        }
+        for legacyID in [
             "kodak_portra_400__kodak_portra_endura",
-            // A negative film, another paper.
             "kodak_portra_400__kodak_2383",
-            // A negative film, the direct scan.
             "kodak_portra_400__kodak_portra_endura__scan",
-            // A slide (a positive film), the direct scan.
             "fujifilm_velvia_100__kodak_portra_endura__scan",
-        ]
-        for entry in cases {
-            let id = try XCTUnwrap(entry["id"]?.string)
-            guard subset.contains(id) else { continue }
-            let params = try catalogueParams(entry)
-            let cpu = try FilmPipeline(params: params).process(rgbIn: input)
-            let plan = try FilmRenderPlan.build(params: params)
-            let gpu = try backend.render(input, plan: plan)
-            let error = deltaE(cpu.rgbOut.data, gpu.rgbOut.data)
-            progress("METAL-PARITY slice4 \(id): mean dE2000 \(error.mean), "
-                + "max dE2000 \(error.max)")
-            XCTAssertLessThan(error.mean, 0.5, "\(id): the mean dE2000 of the GPU")
+        ] {
+            XCTAssertTrue(
+                looks.contains { $0.id == legacyID },
+                "\(legacyID): the former subset must remain covered"
+            )
+        }
+
+        for look in looks {
+            XCTContext.runActivity(named: look.id) { _ in
+                let lookStart = Date()
+                do {
+                    let params = try catalogueParams(
+                        film: look.film, print: look.print, scanFilm: look.scanFilm
+                    )
+                    let cpu = try FilmPipeline(params: params).process(rgbIn: input)
+                    let plan = try FilmRenderPlan.build(params: params)
+                    let gpu = try backend.render(input, plan: plan)
+                    dumpNonFiniteChemistryTaps(gpu, name: look.id)
+                    assertFiniteRGB(cpu.rgbOut.data, label: "CPU \(look.id)")
+                    assertFiniteRGB(gpu.rgbOut.data, label: "Metal \(look.id)")
+                    let error = deltaE(cpu.rgbOut.data, gpu.rgbOut.data)
+                    let milliseconds = Date().timeIntervalSince(lookStart) * 1000
+                    progress("METAL-PARITY \(look.id) \(milliseconds) ms; "
+                        + "mean dE2000 \(error.mean), max dE2000 \(error.max)")
+                    XCTAssertLessThan(
+                        error.mean, 0.5, "\(look.id): the mean dE2000 of the GPU"
+                    )
+                } catch {
+                    let milliseconds = Date().timeIntervalSince(lookStart) * 1000
+                    progress("METAL-PARITY \(look.id) \(milliseconds) ms; ERROR \(error)")
+                    XCTFail("\(look.id): the CPU/GPU comparison threw \(error)")
+                }
+            }
         }
     }
 
-    /// The parameters of a catalogue case.
-    private func catalogueParams(_ entry: JSONValue) throws -> PipelineParams {
-        let film = try XCTUnwrap(try StockCatalog.profile(
-            stock: try XCTUnwrap(entry["film"]?.string)
-        ))
-        let printProfile = try XCTUnwrap(try StockCatalog.profile(
-            stock: try XCTUnwrap(entry["print"]?.string)
-        ))
+    /// The parameters of a catalogue coverage case.
+    private func catalogueParams(
+        film filmStock: String, print printStock: String, scanFilm: Bool
+    ) throws -> PipelineParams {
+        let film = try XCTUnwrap(try StockCatalog.profile(stock: filmStock))
+        let printProfile = try XCTUnwrap(try StockCatalog.profile(stock: printStock))
         var dirCouplers = DirCouplersParams()
         dirCouplers.diffusionSizeUM = 0.0
         var filmRender = FilmRenderParams(dirCouplers: dirCouplers)
@@ -461,7 +560,7 @@ final class MetalParityTests: XCTestCase {
             filmRender: filmRender,
             printRender: PrintRenderParams(glare: GlareParams(active: false)),
             scanner: ScannerParams(unsharpMaskSigma: 0, unsharpMaskAmount: 0),
-            io: IOParams(scanFilm: try XCTUnwrap(entry["mode"]?.string) == "scan_film")
+            io: IOParams(scanFilm: scanFilm)
         )
     }
 

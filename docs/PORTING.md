@@ -1246,7 +1246,7 @@ Other measured quantities:
 | `Tests/FilmPhysicsTests/MetalSourceTests.swift` | The static analysis of the Metal port: the kernel names are unique, every dispatched kernel exists exactly once, the buffer indices are contiguous, the structures have the layout of their Swift counterparts, the shading language uses no `double`, no unavailable C/libm functions (`log1p`, `expm1`, `lgamma`, `tgamma`, `loggamma`, `erf`, `erfc`), no keyword as an identifier and only the valid Metal attributes. |
 | `Tests/FilmPhysicsTests/GrainCounterTests.swift` | The statistical validation of the counter based grain (the reference of the GPU path) against the grain of the CPU reference, against the upstream **fast** path (the algorithm gate, no allowance), against the upstream **default** path (raw and adjusted) and with the **exact** samplers against the upstream **default** path (no allowance). |
 | `Tests/FilmPhysicsTests/ExactSamplerTests.swift` | The unit tests of the exact samplers of the grain: the moments of the exact Poisson and of the exact binomial, the reproducibility of the counter based exact sampler and the underflow of the upstream fast inversion. |
-| `Tests/FilmPhysicsMetalTests/MetalParityTests.swift` | The parity of the GPU against the CPU reference (the slice 2, a subset of the catalogue of the slice 4, the spatial cases of the slice 5, the statistical gate of the grain) and the timing of a 1024 × 1024 image. macOS only. |
+| `Tests/FilmPhysicsMetalTests/MetalParityTests.swift` | The parity of the GPU against the CPU reference (the slice 2, the 42-look every-film catalogue sweep of §7.7, the spatial cases of the slice 5, the statistical gate of the grain) and the timing of a 1024 × 1024 image. macOS only. |
 | `Tests/FilmPhysicsMetalTests/MetalExactGrainTests.swift` | The exact grain of the GPU against the counter based exact CPU reference and against the upstream default path, both with the existing `k = 7.8362` gate and no allowance. macOS only. |
 | `Tests/FilmPhysicsMetalTests/MetalAvailabilityTests.swift` | The fallback of the Metal test target on the platforms that have no Metal (the test skips). |
 
@@ -1508,6 +1508,43 @@ arithmetic, not of the algorithm.
 | the counter based grain against the grain of the CPU, against the upstream **fast** path (no allowance) and against the upstream **default** path (raw and adjusted), with the fast and with the exact samplers (`GrainCounterTests`, `GrainStatisticsTests`, `ExactSamplerTests`) | the grain of the GPU against the grain of the CPU (the statistical gate), with the fast and with the exact samplers (§7.13) |
 | the compilation of the package and of the test targets on Linux | the timing of the GPU against the CPU (a 1024 × 1024 image, the median of three runs after a warm up, in **release**) — note that the CPU side of that measurement costs about **100 s per run** in a debug build (the release build is about twenty times faster) |
 
+#### Catalogue GPU coverage (2026-12-02)
+
+`testTheGPUReproducesTheCPUChainOfTheCatalogue` now makes **42 CPU/GPU
+comparisons** on the existing 6 × 6 `slice4_catalog` image, rather than the
+old four-look family sample:
+
+| Path | Coverage |
+|---|---|
+| film → print → scan | all **20 films**, each on `StockCatalog.printMedia[filmIndex % 8]`, so all **eight print media** occur at least twice; Portra 400 also keeps the two paper pairings of the old sample |
+| direct film scan | all **20 films**, once each |
+
+Thirty-eight are canonical looks of the 148-look fixture: 18 negative/paper
+looks (including the two retained Portra 400 regressions) and all 20 direct
+scans.  The four printed slide looks are
+**supplementary CPU/GPU paths**, not additional upstream reference looks:
+the canonical catalogue has no printed positives.  They are included so the
+paper rotation and the print path cover every film literally.  The complete
+look-by-look table is in the test's documentation comment.  The other 110
+canonical print combinations remain covered by the CPU and plan-evaluator
+suites, not by this GPU sweep.
+
+The numerical acceptance criterion is unchanged: each look must have CPU vs
+GPU **mean ΔE2000 < 0.5**.  Maximum ΔE2000 remains diagnostic only; no new
+maximum gate or other tolerance was introduced.  `assertFiniteRGB` checks
+both CPU and Metal output, and a non-finite Metal result invokes the existing
+`METAL-NONFINITE` stage dump without replacing or skipping the bad value.
+Every look has a named `XCTContext` activity and a `do`/`catch` boundary, so
+an assertion or thrown render error names that look and does not stop later
+looks.  Each success or error writes `METAL-PARITY <look> <ms> ms` to
+standard error, together with the ΔE diagnostics or the error.
+
+These are **runtime Metal tests only on macOS with a Metal device**.  Linux
+does not compile or execute the method; its Metal availability test skips.
+The expanded sweep's duration is not claimed from a Linux run.  The macOS CI
+Metal step/job caps are therefore 20/40 minutes (formerly 15/30), and the
+per-look timings are the measurement to use when reviewing the actual run.
+
 **Metal execution is validated only by the CI on a real Metal device**:
 the *logic* of the kernels is validated on Linux through the executable
 specification, but Linux neither compiles nor runs the MSL.  The first
@@ -1536,7 +1573,7 @@ the timing) exist **only** from those CI runs.
 
 | The job | The cap | The steps |
 |---|---|---|
-| `metal` | 30 minutes | the checkout, the toolchain, the Metal devices, `swift build --build-tests`, the **Metal tests only** (`swift test --skip-build --filter FilmPhysicsMetalTests`, cap 15 minutes), the **timing** in release (`swift test -c release --filter testTheTimingOfTheGPUAndOfTheCPU`, cap 10 minutes, `if: always()`), the upload of `metal.log` and `timing.log` (`if: always()`) |
+| `metal` | 40 minutes | the checkout, the toolchain, the Metal devices, `swift build --build-tests`, the **Metal tests only** (`swift test --skip-build --filter FilmPhysicsMetalTests`, cap 20 minutes, including the 42-look catalogue sweep), the **timing** in release (`swift test -c release --filter testTheTimingOfTheGPUAndOfTheCPU`, cap 10 minutes, `if: always()`), the upload of `metal.log` and `timing.log` (`if: always()`) |
 | `cpu-and-ios` | 70 minutes | the checkout, the toolchain, `swift build --build-tests`, the **CPU tests** (`swift test --skip-build --skip FilmPhysicsMetalTests`, cap 35 minutes), the upload of `cpu.log` (`if: always()`), `xcodebuild -list`, the **iOS build** of **every** scheme of the package (`xcodebuild -scheme <scheme> -destination 'generic/platform=iOS Simulator' build`, the loop over the schemes of `xcodebuild -list`, cap 25 minutes, `if: always()`, `IOS-BUILD <scheme> OK/FAILED` for each of them), the upload of `ios.log` (`if: always()`) |
 
 The cap of a job is **larger** than the sum of the caps of its steps (the

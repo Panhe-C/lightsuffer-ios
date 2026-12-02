@@ -5,8 +5,8 @@ name: CI
 # which need a Metal device).
 #
 # The two jobs run **in parallel**: the CPU tests take about twenty
-# minutes and the Metal tests about ten, and the two of them together
-# exceeded the cap of the single job of the previous layout.
+# minutes.  The Metal catalogue sweep now covers 42 looks and logs the time
+# of every look; its explicit step and job caps below bound the expanded run.
 #
 # The cancellation of the run 43008312020 is **not** known to be the cap
 # of the job alone: the first GPU test produced **no output at all** for
@@ -28,10 +28,10 @@ jobs:
     name: macOS (the Metal port)
     runs-on: macos-15
     # The cap of the job: the build of the tests (a few minutes) plus the
-    # two steps below (15 + 10 minutes).  It must be **larger** than the
+    # two steps below (20 + 10 = 30 minutes).  It must be **larger** than the
     # sum of the caps of the steps, or the cap of the job kills a step
     # that is still running (which is what happened before).
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       # The output of the tests must not be buffered: the log of the CI is
       # a pipe, and a buffered output hides the test that hangs (the
@@ -57,7 +57,10 @@ jobs:
         run: swift build --build-tests
 
       - name: The Metal tests
-        timeout-minutes: 15
+        # The 42-look catalogue sweep prints one METAL-PARITY timing per look.
+        # Twenty minutes leaves headroom over the former 15-minute cap while
+        # keeping the expanded debug run bounded.
+        timeout-minutes: 20
         env:
           # The diagnostic mode of the backend: every pass of a render is
           # committed on its own command buffer and the time it took is

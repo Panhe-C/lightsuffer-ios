@@ -207,19 +207,27 @@ Linux does not compile or run this target.  The new UI tests require macOS CI
 or a local Simulator run; no physical-device execution is claimed.
 
 On macOS the `FilmPhysicsMetalTests` target runs as well: it renders the
-slice 2, a **subset** of the slice 4 catalogue (four looks that cover
-every family: a negative film on two papers, a negative film scanned
-directly and a slide scanned directly) and the slice 5 spatial cases on
-the GPU, compares them with the CPU reference (a mean ΔE200₀₀ below
-0.5), checks the grain with the statistical gate of the slice 6 and prints
-the timing of a 1024 × 1024 image (in release, when `RUN_TIMING=1` is
-set). The lines it prints start with `METAL-PARITY`, `METAL-TIMING` and
-`METAL-PROGRESS`. Without a Metal device the tests skip; a shader that
-does not compile is a **failure**, not a skip. The wait of a command
-buffer is **bounded** (a GPU that never finishes fails the test instead
-of hanging the job), and the diagnostic mode
-(`FILM_METAL_DIAGNOSTIC=1`) commits every pass on its own command buffer
-and prints `METAL-STAGE <kernel> <ms>`.
+slice 2, a **42-look slice 4 sweep** and the slice 5 spatial cases on the
+GPU.  The sweep prints every one of the 20 films on a rotated print medium
+(all eight media are covered), retains the two additional Portra 400/paper
+pairings of the old sample, then directly scans every film.  Thirty-eight
+of these looks are from the canonical 148-look catalogue; the four printed
+slide paths are additional CPU/GPU comparisons because the upstream
+catalogue offers those films as direct scans only.  All 42 use the same
+6 × 6 fixture, check both outputs for non-finite values and retain the
+catalogue's mean ΔE2000 gate below 0.5 (maximum ΔE2000 and per-look
+milliseconds are logged diagnostics, not new thresholds).  Each look has a
+named XCTest activity and its own error boundary, so one failure does not
+stop the sweep.  The GPU tests also check the grain with the statistical
+gate of the slice 6 and print the timing of a 1024 × 1024 image (in
+release, when `RUN_TIMING=1` is set).  The lines they print start with
+`METAL-PARITY`, `METAL-TIMING` and `METAL-PROGRESS`; catalogue timings use
+`METAL-PARITY <look> <ms> ms`.  Without a Metal device the tests skip; a
+shader that does not compile is a **failure**, not a skip.  Linux neither
+compiles nor executes these Metal tests.  The wait of a command buffer is
+**bounded** (a GPU that never finishes fails the test instead of hanging
+the job), and the diagnostic mode (`FILM_METAL_DIAGNOSTIC=1`) commits every
+pass on its own command buffer and prints `METAL-STAGE <kernel> <ms>`.
 
 The test target checks the package scaffold and the bundled profiles, and
 validates the ported slices against the reference fixtures:
