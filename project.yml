@@ -36,6 +36,20 @@ targets:
         PRODUCT_NAME: LightSuffer
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"
+  LightSufferUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: UITests
+    dependencies:
+      - target: LightSuffer
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.lightsuffer.LightSufferUITests
+        SWIFT_VERSION: "5.9"
+        TEST_TARGET_NAME: LightSuffer
 schemes:
   LightSuffer:
     build:
@@ -43,3 +57,7 @@ schemes:
         LightSuffer: all
     run:
       config: Debug
+    test:
+      config: Debug
+      targets:
+        - LightSufferUITests

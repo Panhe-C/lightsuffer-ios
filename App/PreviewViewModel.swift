@@ -5,6 +5,12 @@ import FrameCore
 import LightSufferPreview
 import PhotosUI
 import SwiftUI
+import UniformTypeIdentifiers
+
+struct RenderedPreviewDetail: @unchecked Sendable {
+    let image: CGImage
+    let plan: PreviewZoomDetailPlan
+}
 
 @MainActor
 final class PreviewViewModel: ObservableObject {
@@ -29,6 +35,10 @@ final class PreviewViewModel: ObservableObject {
     /// The 1280 pixel grade with the border of the export; `nil` when no
     /// border is selected.
     @Published private(set) var framedImage: CGImage?
+    /// A transient visible-crop render for the current settled zoom. The base
+    /// preview remains visible whenever this is nil or being rendered.
+    @Published private(set) var detail: RenderedPreviewDetail?
+    @Published private(set) var detailErrorMessage: String?
     @Published private(set) var backendName: String?
     @Published private(set) var errorMessage: String?
     @Published private(set) var look: StockCatalog.Look
@@ -75,6 +85,7 @@ final class PreviewViewModel: ObservableObject {
     @Published private(set) var inputStatus: String?
 
     var isRAWPhoto: Bool { photoKind?.isRAW == true }
+    var sourceSize: PreviewSize? { preparedPhoto?.sourceSize }
 
     // MARK: - The export
 
@@ -84,16 +95,25 @@ final class PreviewViewModel: ObservableObject {
     /// The look of the running export: an export keeps the snapshot it was
     /// started with, so a later change of the look does not modify it.
     @Published private(set) var exportSnapshotName: String?
+    /// The last completed temporary file. A normal Photos export can be shared
+    /// again without another render or another authorization request.
+    @Published private(set) var shareURL: URL?
+    /// Non-nil presents the activity controller for a share-only export.
+    @Published private(set) var shareItem: ExportShareItem?
 
     private let session: PreviewSession
     private var selectionID = 0
     private var preparedPhoto: PreparedPhoto?
     private var loadTask: Task<Void, Never>?
     private var renderTask: Task<Void, Never>?
+    private var renderedRequest: PreviewRenderRequest?
+    private var detailTask: Task<Void, Never>?
+    private var detailGeneration: UInt64 = 0
     private var advancedRefreshTask: Task<Void, Never>?
     private var exportTask: Task<Void, Never>?
     private var exportCancellation: ExportCancellation?
     private var exportGeneration: UInt64 = 0
+    private var exportDestination: ExportDestination = .photoLibrary
 
     init() {
         let session = PreviewSession()
@@ -110,6 +130,8 @@ final class PreviewViewModel: ObservableObject {
                 self?.render(request)
             }
         }
+
+        loadBundledTestImageIfRequested()
     }
 
     var films: [StockDescriptor] { session.availableFilms }
@@ -147,29 +169,7 @@ final class PreviewViewModel: ObservableObject {
     }
 
     func select(_ item: PhotosPickerItem?) {
-        selectionID += 1
-        let currentSelection = selectionID
-        loadTask?.cancel()
-        renderTask?.cancel()
-        loadTask = nil
-        renderTask = nil
-        // The session's documented new-photo policy resets WB and colour-space
-        // settings, preventing a processed photo from inheriting RAW-only WB.
-        session.photoDidChange(resetInputSettings: true)
-        inputSettings = session.inputSettings
-
-        // A new photo invalidates a running export.
-        cancelExport()
-
-        errorMessage = nil
-        backendName = nil
-        preparedPhoto = nil
-        originalImage = nil
-        gradedImage = nil
-        framedImage = nil
-        photoKind = nil
-        inputStatus = nil
-
+        let currentSelection = beginPhotoSelection()
         guard let item else {
             activity = .idle
             return
@@ -183,34 +183,123 @@ final class PreviewViewModel: ObservableObject {
                 guard let data = try await item.loadTransferable(type: Data.self) else {
                     throw PreviewSelectionError.emptyPhoto
                 }
-                try Task.checkCancellation()
-
-                let prepared = try await Task.detached(priority: .userInitiated) {
-                    try PhotoDecoder.decode(
-                        data: data,
-                        typeIdentifier: pickerTypeIdentifier,
-                        settings: decodeSettings
-                    )
-                }.value
-                try Task.checkCancellation()
-                guard currentSelection == selectionID else { return }
-
-                preparedPhoto = prepared
-                originalImage = prepared.original
-                photoKind = prepared.kind
-                inputStatus = prepared.inputStatus
-                activity = .rendering
-                // Look changes made while decoding are already reflected in
-                // the session generation and in the request it will emit.
-                session.photoBecameReady()
+                try await decodePhoto(
+                    data: data,
+                    typeIdentifier: pickerTypeIdentifier,
+                    filename: nil,
+                    settings: decodeSettings,
+                    selection: currentSelection
+                )
             } catch {
-                guard currentSelection == selectionID,
-                      !Task.isCancelled,
-                      !(error is CancellationError) else { return }
-                activity = .idle
-                errorMessage = error.localizedDescription
+                photoLoadDidFail(error, selection: currentSelection)
             }
         }
+    }
+
+    /// XCUITest launches bypass Photos with a known, tiny sRGB source. The
+    /// resource is inert during normal launches: no argument, no bundled read.
+    private func loadBundledTestImageIfRequested() {
+        guard ProcessInfo.processInfo.arguments.contains("-UITestImage") else { return }
+        do {
+            guard let url = Bundle.main.url(
+                forResource: "UITestImage", withExtension: "jpg"
+            ) else {
+                throw PreviewSelectionError.missingUITestImage
+            }
+            let data = try Data(contentsOf: url)
+            let currentSelection = beginPhotoSelection()
+            let decodeSettings = inputSettings
+            activity = .loading
+            loadTask = Task {
+                do {
+                    try await decodePhoto(
+                        data: data,
+                        typeIdentifier: UTType.jpeg.identifier,
+                        filename: url.lastPathComponent,
+                        settings: decodeSettings,
+                        selection: currentSelection
+                    )
+                } catch {
+                    photoLoadDidFail(error, selection: currentSelection)
+                }
+            }
+        } catch {
+            activity = .idle
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Invalidates all work belonging to the previous picker item or injected
+    /// test image, and resets the per-photo input policy exactly once.
+    private func beginPhotoSelection() -> Int {
+        selectionID += 1
+        loadTask?.cancel()
+        renderTask?.cancel()
+        loadTask = nil
+        renderTask = nil
+        renderedRequest = nil
+        invalidateDetail()
+        // The session's documented new-photo policy resets WB and colour-space
+        // settings, preventing a processed photo from inheriting RAW-only WB.
+        session.photoDidChange(resetInputSettings: true)
+        inputSettings = session.inputSettings
+
+        // A new photo invalidates a running export and the previous photo's
+        // completed share action. Its temp bytes remain until the next export's
+        // documented cleanup, but can no longer be shared accidentally here.
+        cancelExport()
+        shareURL = nil
+        shareItem = nil
+        exportState = .idle
+
+        errorMessage = nil
+        backendName = nil
+        preparedPhoto = nil
+        originalImage = nil
+        gradedImage = nil
+        framedImage = nil
+        photoKind = nil
+        inputStatus = nil
+        return selectionID
+    }
+
+    /// Shared picker/test-image decode and publication path. Decoding and the
+    /// subsequent physical render use the same session generation policy.
+    private func decodePhoto(
+        data: Data,
+        typeIdentifier: String?,
+        filename: String?,
+        settings: PhotoInputSettings,
+        selection currentSelection: Int
+    ) async throws {
+        try Task.checkCancellation()
+        let prepared = try await Task.detached(priority: .userInitiated) {
+            try PhotoDecoder.decode(
+                data: data,
+                typeIdentifier: typeIdentifier,
+                filename: filename,
+                settings: settings
+            )
+        }.value
+        try Task.checkCancellation()
+        guard currentSelection == selectionID else { return }
+
+        preparedPhoto = prepared
+        originalImage = prepared.original
+        photoKind = prepared.kind
+        inputStatus = prepared.inputStatus
+        activity = .rendering
+        // Look changes made while decoding are already reflected in the
+        // session generation and in the request it will emit.
+        session.photoBecameReady()
+    }
+
+    private func photoLoadDidFail(_ error: Error, selection currentSelection: Int) {
+        guard currentSelection == selectionID,
+              !Task.isCancelled,
+              !(error is CancellationError) else { return }
+        activity = .idle
+        errorMessage = error.localizedDescription
     }
 
     private func performLookChange(_ change: () throws -> Void) {
@@ -292,6 +381,8 @@ final class PreviewViewModel: ObservableObject {
     private func renderDidInvalidate() {
         renderTask?.cancel()
         renderTask = nil
+        renderedRequest = nil
+        invalidateDetail()
         errorMessage = nil
         if preparedPhoto != nil {
             // This covers both the debounce interval and the actual render.
@@ -337,6 +428,7 @@ final class PreviewViewModel: ObservableObject {
                 photoKind = accepted.0.kind
                 inputStatus = accepted.0.inputStatus
                 gradedImage = accepted.1.image
+                renderedRequest = request
                 backendName = accepted.1.backendName
                 errorMessage = nil
                 activity = .idle
@@ -362,6 +454,7 @@ final class PreviewViewModel: ObservableObject {
     func selectBorder(style: BorderStyle) {
         guard style != exportBorderStyle else { return }
         exportBorderStyle = style
+        invalidateDetail()
         applyBorderPreview()
     }
 
@@ -397,13 +490,90 @@ final class PreviewViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Zoom detail
+
+    /// Invalidates the debounce/render as soon as a zoom gesture changes. The
+    /// 1280 px image remains on screen until a new crop has been accepted.
+    func zoomDidChange() {
+        invalidateDetail()
+    }
+
+    /// Debounces the end of a pinch, pan, double tap or viewport change by
+    /// 300 ms. Crop work runs off the main actor and is accepted only if both
+    /// the preview generation and zoom generation are still current.
+    func zoomDidSettle(_ plan: PreviewZoomDetailPlan?) {
+        invalidateDetail()
+        guard let plan,
+              plan.transform.scale >= PreviewZoomGeometry.detailThresholdScale,
+              exportBorderStyle == .none,
+              let photo = preparedPhoto,
+              let gradedImage,
+              plan.imageSize == PreviewSize(
+                width: gradedImage.width, height: gradedImage.height
+              ),
+              plan.sourceSize == photo.sourceSize,
+              let request = renderedRequest,
+              session.isCurrent(request.generation) else { return }
+
+        let generation = detailGeneration
+        let selection = selectionID
+        detailTask = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 300_000_000)
+                try Task.checkCancellation()
+                guard let self,
+                      generation == self.detailGeneration,
+                      selection == self.selectionID else { return }
+
+                let rendered = try await Task.detached(priority: .userInitiated) {
+                    let crop = try PhotoDecoder.decodeCrop(
+                        photo: photo,
+                        crop: plan.sourceCrop,
+                        targetSize: plan.targetSize,
+                        settings: request.inputSettings
+                    )
+                    let output = try PreviewRenderer.renderDetail(
+                        meteringPhoto: photo,
+                        crop: crop,
+                        request: request,
+                        plan: plan
+                    )
+                    return RenderedPreviewDetail(image: output.image, plan: plan)
+                }.value
+                try Task.checkCancellation()
+                guard generation == self.detailGeneration,
+                      selection == self.selectionID,
+                      self.session.isCurrent(request.generation) else { return }
+                self.detail = rendered
+                self.detailTask = nil
+            } catch {
+                guard let self,
+                      generation == self.detailGeneration,
+                      selection == self.selectionID,
+                      !Task.isCancelled,
+                      !(error is CancellationError) else { return }
+                self.detailErrorMessage =
+                    "Zoom detail is unavailable; showing the standard preview. \(error.localizedDescription)"
+                self.detailTask = nil
+            }
+        }
+    }
+
+    private func invalidateDetail() {
+        detailGeneration &+= 1
+        detailTask?.cancel()
+        detailTask = nil
+        detail = nil
+        detailErrorMessage = nil
+    }
+
     /// Starts the full-resolution export.
     ///
     /// The export runs on the snapshot of the look, the adjustments, the input
     /// settings, the border and the format of this moment: a later look change does
     /// not modify the file that is being written.  A newer export cancels the
     /// running one.
-    func startExport() {
+    func startExport(destination: ExportDestination = .photoLibrary) {
         guard let photo = preparedPhoto else { return }
         guard !isExportRunning else { return }
 
@@ -427,6 +597,9 @@ final class PreviewViewModel: ObservableObject {
         let generation = exportGeneration
         let cancellation = ExportCancellation()
         exportCancellation = cancellation
+        exportDestination = destination
+        shareURL = nil
+        shareItem = nil
         exportSnapshotName = look.name
         exportState = .running(ExportProgress(stage: .decoding, fractionCompleted: 0))
 
@@ -447,13 +620,18 @@ final class PreviewViewModel: ObservableObject {
                         photo: photo,
                         request: request,
                         progress: report,
-                        cancellation: cancellation
+                        cancellation: cancellation,
+                        destination: destination
                     )
                 }.value
                 try Task.checkCancellation()
                 guard generation == exportGeneration else { return }
                 exportCancellation = nil
                 exportSnapshotName = nil
+                shareURL = outcome.fileURL
+                if destination == .share {
+                    shareItem = ExportShareItem(url: outcome.fileURL)
+                }
                 exportState = .saved(summary(for: outcome))
             } catch {
                 guard generation == exportGeneration else { return }
@@ -466,6 +644,12 @@ final class PreviewViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Dismisses the activity controller without deleting the completed file;
+    /// its ShareLink remains available until the next export or photo selection.
+    func dismissShare() {
+        shareItem = nil
     }
 
     /// Cancels the running export.
@@ -501,25 +685,42 @@ final class PreviewViewModel: ObservableObject {
         case .encoding:
             return "Encoding…"
         case .saving:
-            return "Saving to the photo library…"
+            switch exportDestination {
+            case .photoLibrary:
+                return "Saving to the photo library…"
+            case .share:
+                return "Preparing the file to share…"
+            }
         }
     }
 
     private func summary(for outcome: ExportOutcome) -> String {
         let megabytes = Double(outcome.byteCount) / 1_048_576
-        return String(
-            format: "Saved to your photo library. %.1f MB, %d tile(s), %@ backend.",
+        let details = String(
+            format: "%.1f MB, %d tile(s), %@ backend.",
             megabytes,
             outcome.tileCount,
             outcome.backendName
         )
+        switch outcome.destination {
+        case .photoLibrary:
+            return "Saved to your photo library. \(details)"
+        case .share:
+            return "Ready to share. \(details)"
+        }
     }
 }
 
 private enum PreviewSelectionError: LocalizedError {
     case emptyPhoto
+    case missingUITestImage
 
     var errorDescription: String? {
-        "The selected photo did not provide any image data."
+        switch self {
+        case .emptyPhoto:
+            return "The selected photo did not provide any image data."
+        case .missingUITestImage:
+            return "The UI test image is missing from the app bundle."
+        }
     }
 }

@@ -2,8 +2,8 @@
 //  SpectralUpsampling.swift
 //  light suffer胶片 — iOS app
 //
-//  The hanatos 2025 spectral upsampling: the RGB → spectrum → raw sensor
-//  response conversion of the camera stage.
+//  The hanatos 2025 and Mallett–Yuksel 2019 spectral upsampling methods:
+//  the RGB → spectrum → raw sensor response conversion of the camera stage.
 //
 //  film modeling powered by spektrafilm
 //  https://github.com/andreavolpato/spektrafilm
@@ -94,6 +94,20 @@ public struct HanatosTCLUT: Equatable, Sendable {
 
 /// The hanatos 2025 spectral upsampling.
 public enum SpectralUpsampling {
+
+    /// Converts the log sensitivity of a profile into the linear sensitivity
+    /// used by both camera upsampling methods.
+    ///
+    /// This is the canonical profile preparation of
+    /// `FilmingStage._rgb_to_film_raw`: missing profile samples retain the
+    /// upstream `10 ** log_sensitivity` / `np.nan_to_num` semantics. It is not
+    /// a sanitisation of rendered pixels; non-finite raw output is never
+    /// hidden by the Mallett–Yuksel implementation below.
+    public static func linearSensitivity(of film: Profile) -> [[Double]] {
+        film.data.logSensitivity.map { row in
+            Numerics.nanToNum(row.map { pow(10.0, $0) })
+        }
+    }
 
     /// The maximum correction of the hanatos 2025 log exposure surface, in
     /// stops.
@@ -622,6 +636,132 @@ public enum SpectralUpsampling {
         }
         return raw
     }
+
+    /// Converts RGB values into raw sensor responses with the Mallett–Yuksel
+    /// 2019 spectral-primary decomposition.
+    ///
+    /// Upstream reference:
+    /// `spektrafilm.utils.spectral_upsampling.rgb_to_raw_mallett2019`.
+    /// Unlike hanatos2025, this method always converts the input to **linear
+    /// sRGB**, integrates the three sRGB basis spectra under the film's
+    /// reference illuminant and divides by the green response of a 0.184
+    /// mid-grey field. Input gamut compression and the hanatos adaptation
+    /// settings do not apply to this method upstream.
+    ///
+    /// - Parameters:
+    ///   - rgb: interleaved RGB values, three per pixel.
+    ///   - sensitivity: linear film sensitivity, `[wavelength][channel]`.
+    ///   - basis: aligned Mallett–Yuksel sRGB basis, `[wavelength][RGB]`.
+    ///   - illuminant: the film reference illuminant spectrum.
+    ///   - colourspace: the input RGB colourspace.
+    ///   - applyCCTFDecoding: whether the input uses its colourspace CCTF.
+    public static func rgbToRawMallett2019(
+        rgb: [Double],
+        sensitivity: [[Double]],
+        basis: [[Double]],
+        illuminant: [Double],
+        colourspace: RGBColourspace,
+        applyCCTFDecoding: Bool
+    ) throws -> [Double] {
+        let upsampling = try Mallett2019SpectralUpsampling(
+            sensitivity: sensitivity,
+            basis: basis,
+            illuminant: illuminant
+        )
+        return upsampling.rawFromRGB(
+            rgb: rgb,
+            colourspace: colourspace,
+            applyCCTFDecoding: applyCCTFDecoding
+        )
+    }
+}
+
+// MARK: - Mallett–Yuksel 2019
+
+/// The pixel-independent part of the Mallett–Yuksel 2019 camera conversion.
+///
+/// `rgbToRaw[input * 3 + output]` is the spectral integral
+/// `Σλ basis[λ][input] · illuminant[λ] · sensitivity[λ][output]`. Precomputing
+/// these nine coefficients is algebraically the upstream einsum, but reduces
+/// the per-pixel work to the same 3 × 3 multiply after the input has been
+/// converted to linear sRGB. The final division by `rawMidgrayGreen` remains
+/// per pixel, in the same place as upstream.
+public struct Mallett2019SpectralUpsampling: Equatable, Sendable {
+
+    /// The integrated sRGB-primary to film-raw matrix, nine row-major values.
+    public let rgbToRaw: [Double]
+    /// The green-channel raw response of `0.184 · illuminant`, the upstream
+    /// exposure normalisation denominator.
+    public let rawMidgrayGreen: Double
+
+    /// Integrates the basis under the reference illuminant and film
+    /// sensitivity.
+    public init(
+        sensitivity: [[Double]],
+        basis: [[Double]],
+        illuminant: [Double]
+    ) throws {
+        let wavelengths = sensitivity.count
+        guard wavelengths > 0,
+              basis.count == wavelengths,
+              illuminant.count == wavelengths,
+              sensitivity.allSatisfy({ $0.count >= 3 }),
+              basis.allSatisfy({ $0.count >= 3 }) else {
+            throw PipelineError.invalidInputs(
+                "Mallett 2019 expects equally sampled sensitivity, basis and illuminant "
+                    + "tables with three channels"
+            )
+        }
+
+        var matrix = [Double](repeating: 0, count: 9)
+        var midgray = 0.0
+        for wavelength in 0..<wavelengths {
+            let light = illuminant[wavelength]
+            for input in 0..<3 {
+                let illuminatedBasis: Double = basis[wavelength][input] * light
+                let matrixRow: Int = input * 3
+                for output in 0..<3 {
+                    let matrixIndex: Int = matrixRow + output
+                    let sensitivityValue: Double = sensitivity[wavelength][output]
+                    matrix[matrixIndex] += illuminatedBasis * sensitivityValue
+                }
+            }
+            midgray += light * 0.184 * sensitivity[wavelength][1]
+        }
+        self.rgbToRaw = matrix
+        self.rawMidgrayGreen = midgray
+    }
+
+    /// Converts an interleaved RGB image into normalised raw sensor response.
+    ///
+    /// No non-finite pixel is replaced or skipped: arithmetic propagates it,
+    /// so a bad input cannot silently turn into a plausible rendered colour.
+    public func rawFromRGB(
+        rgb: [Double],
+        colourspace: RGBColourspace,
+        applyCCTFDecoding: Bool
+    ) -> [Double] {
+        let pixels = rgb.count / 3
+        var raw = [Double](repeating: 0, count: pixels * 3)
+        let inputToSRGB = ColourScience.matrixRGBToRGB(from: colourspace, to: .sRGB)
+        for pixel in 0..<pixels {
+            let pixelBase: Int = pixel * 3
+            var input: [Double] = Array(rgb[pixelBase..<(pixelBase + 3)])
+            if applyCCTFDecoding {
+                input = input.map { colourspace.decode($0) }
+            }
+            let linearSRGB: [Double] = Matrix.multiply(inputToSRGB, input)
+            for output in 0..<3 {
+                var value: Double = 0.0
+                for component in 0..<3 {
+                    let coefficient: Double = rgbToRaw[component * 3 + output]
+                    value += linearSRGB[component] * coefficient
+                }
+                raw[pixelBase + output] = value / rawMidgrayGreen
+            }
+        }
+        return raw
+    }
 }
 
 // MARK: - The lookup table cache
@@ -688,9 +828,7 @@ public enum HanatosTCLUTCache {
     ) throws -> HanatosTCLUT {
         let illuminants = try Resources.illuminants()
         let wavelengths = film.data.wavelengths
-        let sensitivity = film.data.logSensitivity.map { row in
-            Numerics.nanToNum(row.map { pow(10.0, $0) })
-        }
+        let sensitivity = SpectralUpsampling.linearSensitivity(of: film)
         var adaptation = film.hanatos2025Adaptation()
         adaptation.applyWindow = settings.applyHanatos2025AdaptationWindow
         adaptation.applySurface = settings.applyHanatos2025AdaptationSurface

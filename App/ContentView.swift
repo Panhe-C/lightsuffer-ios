@@ -7,10 +7,31 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var model = PreviewViewModel()
+    @Environment(\.displayScale) private var displayScale
     @State private var selection: PhotosPickerItem?
     @State private var holdingOriginal = false
     @State private var showingAdjustments = false
     @State private var showingAdvanced = false
+    @State private var zoomTransform = PreviewZoomTransform.fit
+    @State private var viewportSize: PreviewZoomSize?
+    @State private var magnificationStart: PreviewMagnificationStart?
+    @State private var panStart: PreviewZoomTransform?
+    @State private var activeZoomGesture: ActivePreviewZoomGesture?
+
+    private var shareSheetBinding: Binding<ExportShareItem?> {
+        Binding(
+            get: {
+                // A share export can finish while Adjustments is open. Defer
+                // its sheet until both parameter panels are dismissed instead
+                // of asking an already-presenting view to show another sheet.
+                guard !showingAdjustments, !showingAdvanced else { return nil }
+                return model.shareItem
+            },
+            set: { newValue in
+                if newValue == nil { model.dismissShare() }
+            }
+        )
+    }
 
     private var displayedImage: CGImage? {
         if holdingOriginal {
@@ -27,15 +48,7 @@ struct ContentView: View {
                 Color.black.ignoresSafeArea()
 
                 if let image = displayedImage {
-                    Image(decorative: image, scale: 1, orientation: .up)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .contentShape(Rectangle())
-                        .gesture(compareGesture)
-                        .accessibilityLabel(
-                            holdingOriginal ? "Original photo" : "Film-graded preview"
-                        )
+                    previewCanvas(image)
                 } else {
                     VStack(spacing: 12) {
                         Image(systemName: "photo.on.rectangle.angled")
@@ -49,6 +62,8 @@ struct ContentView: View {
                     }
                     .foregroundStyle(.white)
                     .padding()
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("empty-state")
                 }
 
                 if model.activity != .idle {
@@ -84,15 +99,21 @@ struct ContentView: View {
                 bottomControls
             }
             .onChange(of: selection) { _, newSelection in
-                holdingOriginal = false
+                resetZoom()
                 model.select(newSelection)
             }
         }
         .sheet(isPresented: $showingAdjustments) {
             adjustmentsSheet
         }
-        .sheet(isPresented: $showingAdvanced) {
-            AdvancedParametersView(model: model)
+        .sheet(item: shareSheetBinding) { item in
+            ExportShareSheet(
+                fileURL: item.url,
+                onComplete: { model.dismissShare() }
+            )
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("export.share.sheet")
+                .presentationDetents([.medium, .large])
         }
         .preferredColorScheme(.dark)
     }
@@ -106,7 +127,6 @@ struct ContentView: View {
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             }
-
             filmStrip
 
             HStack(alignment: .center, spacing: 12) {
@@ -135,7 +155,7 @@ struct ContentView: View {
             exportStatus
 
             if model.gradedImage != nil {
-                Text("Hold the photo to compare with the original")
+                Text("Pinch to zoom · Double-tap for 2× · Hold to compare")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -146,9 +166,11 @@ struct ContentView: View {
         .background(.ultraThinMaterial)
     }
 
-    /// The compact export control: the border, the format and the button.
+    /// Border and format above two explicit destinations: Save to Photos and
+    /// Share. The latter never requests Photos authorization.
     private var exportControls: some View {
-        HStack(spacing: 10) {
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
             Menu {
                 ForEach(ExportRequest.offeredBorderStyles, id: \.self) { style in
                     Button {
@@ -180,6 +202,7 @@ struct ContentView: View {
                             Text(format.displayName)
                         }
                     }
+                    .accessibilityIdentifier("export.format.\(format.rawValue)")
                 }
             } label: {
                 Label(model.exportFormat.displayName, systemImage: "photo")
@@ -188,18 +211,35 @@ struct ContentView: View {
             .disabled(model.isExportRunning)
             .accessibilityIdentifier("export-format")
 
-            Spacer(minLength: 0)
-
-            Button {
-                model.startExport()
-            } label: {
-                Label("Export", systemImage: "square.and.arrow.up")
-                    .font(.callout.weight(.medium))
+                Spacer(minLength: 0)
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(!model.canExport)
-            .accessibilityIdentifier("export-button")
+
+            HStack(spacing: 10) {
+                Button {
+                    model.startExport()
+                } label: {
+                    Label("Export", systemImage: "square.and.arrow.down")
+                        .font(.callout.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!model.canExport)
+                .accessibilityIdentifier("export-button")
+
+                Button {
+                    model.startExport(destination: .share)
+                } label: {
+                    Label("Share", systemImage: "square.and.arrow.up")
+                        .font(.callout.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(!model.canExport)
+                .accessibilityIdentifier("export.share")
+            }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("export.panel")
     }
 
     /// The progress of the export, and its cancel control.
@@ -236,11 +276,20 @@ struct ContentView: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         case .saved(let summary):
-            Label(summary, systemImage: "checkmark.circle.fill")
-                .font(.footnote)
-                .foregroundStyle(.green)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(spacing: 7) {
+                Label(summary, systemImage: "checkmark.circle.fill")
+                    .font(.footnote)
+                    .foregroundStyle(.green)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let shareURL = model.shareURL {
+                    ShareLink(item: shareURL) {
+                        Label("Share exported file", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("export.share.completed")
+                }
+            }
         case .failed(let message):
             Label(message, systemImage: "exclamationmark.triangle.fill")
                 .font(.footnote)
@@ -271,6 +320,7 @@ struct ContentView: View {
                         }
                         .buttonStyle(.plain)
                         .id(film.stock)
+                        .accessibilityIdentifier("film.stock.\(film.stock)")
                         .accessibilityValue(selected ? "Selected" : "Not selected")
                         .accessibilityHint("Selects this film and its default print or scan")
                     }
@@ -278,6 +328,8 @@ struct ContentView: View {
                 .padding(.horizontal, 2)
             }
             .frame(height: 38)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("film-picker")
             .onChange(of: model.look.film.stock) { _, stock in
                 withAnimation {
                     proxy.scrollTo(stock, anchor: .center)
@@ -464,8 +516,14 @@ struct ContentView: View {
                     Button("Done") {
                         showingAdjustments = false
                     }
+                    .accessibilityIdentifier("adjustments.close")
                 }
             }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("adjustments.sheet")
+        .sheet(isPresented: $showingAdvanced) {
+            AdvancedParametersView(model: model)
         }
         .presentationDetents([.medium, .large])
     }
@@ -524,10 +582,216 @@ struct ContentView: View {
         )
     }
 
+    /// The image and detail overlay share the same viewport and transform.
+    /// The base image stays visible beneath the overlay at all times.
+    private func previewCanvas(_ image: CGImage) -> some View {
+        GeometryReader { proxy in
+            let size = PreviewZoomSize(
+                width: Double(proxy.size.width), height: Double(proxy.size.height)
+            )
+            ZStack {
+                Image(
+                    image,
+                    scale: 1,
+                    orientation: .up,
+                    label: Text(holdingOriginal ? "Original photo" : "Film-graded preview")
+                )
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: proxy.size.width, height: proxy.size.height)
+                    .scaleEffect(CGFloat(zoomTransform.scale))
+                    .offset(
+                        x: CGFloat(zoomTransform.offset.x),
+                        y: CGFloat(zoomTransform.offset.y)
+                    )
+                    .accessibilityIdentifier("preview.image")
+                    .accessibilityLabel(
+                        holdingOriginal ? "Original photo" : "Film-graded preview"
+                    )
+                    .accessibilityValue(
+                        "\(holdingOriginal || model.gradedImage == nil ? "Original photo" : "Film grade") "
+                            + "\(model.activity == .idle ? "ready" : "rendering"), "
+                            + "\(Int((zoomTransform.scale * 100).rounded())) percent zoom"
+                    )
+                    .accessibilityHint(
+                        "Pinch to zoom up to eight times. Double-tap to toggle two times zoom and fit. Drag to pan while zoomed. Hold to compare with the original."
+                    )
+
+                detailOverlay(viewportSize: size)
+
+                if let detailErrorMessage = model.detailErrorMessage {
+                    Label(detailErrorMessage, systemImage: "exclamationmark.triangle")
+                        .font(.caption2)
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(8)
+                        .frame(
+                            maxWidth: .infinity,
+                            maxHeight: .infinity,
+                            alignment: .bottom
+                        )
+                        .allowsHitTesting(false)
+                        .accessibilityIdentifier("preview-detail-error")
+                }
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .clipped()
+            .contentShape(Rectangle())
+            .simultaneousGesture(magnificationGesture)
+            .simultaneousGesture(panGesture)
+            .simultaneousGesture(compareGesture)
+            .simultaneousGesture(doubleTapGesture)
+            .onAppear {
+                updateViewport(size)
+            }
+            .onChange(of: proxy.size) { _, _ in
+                updateViewport(size)
+            }
+            .onChange(of: model.activity) { _, activity in
+                if activity == .idle { scheduleDetailRender() }
+            }
+            .onChange(of: model.exportBorderStyle) { _, _ in
+                scheduleDetailRender()
+            }
+            .onChange(of: displayScale) { _, _ in
+                scheduleDetailRender()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func detailOverlay(viewportSize viewport: PreviewZoomSize) -> some View {
+        if let detail = model.detail,
+           !holdingOriginal,
+           model.framedImage == nil,
+           detail.plan.transform == zoomTransform,
+           detail.plan.viewportSize == viewport {
+            let rect = PreviewZoomGeometry.viewRect(
+                forSourceRect: detail.plan.sourceCrop.continuous,
+                transform: detail.plan.transform,
+                imageSize: detail.plan.imageSize,
+                sourceSize: detail.plan.sourceSize,
+                viewportSize: viewport
+            )
+            Image(decorative: detail.image, scale: 1, orientation: .up)
+                .resizable()
+                .frame(width: CGFloat(rect.width), height: CGFloat(rect.height))
+                .position(x: CGFloat(rect.midX), y: CGFloat(rect.midY))
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private var magnificationGesture: some Gesture {
+        MagnifyGesture()
+            .onChanged { value in
+                guard let viewportSize, let currentImageSize else { return }
+                if activeZoomGesture != .pinch {
+                    model.zoomDidChange()
+                    activeZoomGesture = .pinch
+                    panStart = nil
+                }
+                holdingOriginal = false
+                let start: PreviewMagnificationStart
+                if let magnificationStart {
+                    start = magnificationStart
+                } else {
+                    start = PreviewMagnificationStart(
+                        transform: zoomTransform,
+                        anchor: PreviewZoomPoint(
+                            x: Double(value.startAnchor.x) * viewportSize.width,
+                            y: Double(value.startAnchor.y) * viewportSize.height
+                        )
+                    )
+                    magnificationStart = start
+                }
+                applyZoom(
+                    PreviewZoomGeometry.magnified(
+                        from: start.transform,
+                        by: Double(value.magnification),
+                        anchor: start.anchor,
+                        imageSize: currentImageSize,
+                        viewportSize: viewportSize
+                    )
+                )
+            }
+            .onEnded { _ in
+                magnificationStart = nil
+                if activeZoomGesture == .pinch {
+                    activeZoomGesture = nil
+                    scheduleDetailRender()
+                }
+            }
+    }
+
+    private var panGesture: some Gesture {
+        DragGesture(minimumDistance: 12, coordinateSpace: .local)
+            .onChanged { value in
+                guard zoomTransform.scale > PreviewZoomGeometry.minimumScale,
+                      !holdingOriginal,
+                      activeZoomGesture != .pinch,
+                      let viewportSize,
+                      let currentImageSize else { return }
+                if activeZoomGesture != .pan {
+                    model.zoomDidChange()
+                    activeZoomGesture = .pan
+                    panStart = zoomTransform
+                }
+                guard let panStart else { return }
+                applyZoom(
+                    PreviewZoomTransform(
+                        scale: panStart.scale,
+                        offset: PreviewZoomOffset(
+                            x: panStart.offset.x + Double(value.translation.width),
+                            y: panStart.offset.y + Double(value.translation.height)
+                        )
+                    )
+                )
+            }
+            .onEnded { _ in
+                panStart = nil
+                if activeZoomGesture == .pan {
+                    activeZoomGesture = nil
+                    scheduleDetailRender()
+                }
+            }
+    }
+
+    private var doubleTapGesture: some Gesture {
+        SpatialTapGesture(count: 2, coordinateSpace: .local)
+            .onEnded { value in
+                guard let viewportSize, let currentImageSize else { return }
+                model.zoomDidChange()
+                holdingOriginal = false
+                activeZoomGesture = nil
+                magnificationStart = nil
+                panStart = nil
+                let target = PreviewZoomGeometry.doubleTapTransform(
+                    from: zoomTransform,
+                    at: PreviewZoomPoint(
+                        x: Double(value.location.x), y: Double(value.location.y)
+                    ),
+                    imageSize: currentImageSize,
+                    viewportSize: viewportSize
+                )
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    applyZoom(target)
+                }
+                scheduleDetailRender()
+            }
+    }
+
     private var compareGesture: some Gesture {
-        DragGesture(minimumDistance: 0)
-            .onChanged { _ in
-                if model.gradedImage != nil {
+        LongPressGesture(minimumDuration: 0.35, maximumDistance: 12)
+            .sequenced(before: DragGesture(minimumDistance: 0))
+            .onChanged { value in
+                if case .second(true, _) = value,
+                   activeZoomGesture == nil,
+                   model.gradedImage != nil {
                     holdingOriginal = true
                 }
             }
@@ -535,4 +799,73 @@ struct ContentView: View {
                 holdingOriginal = false
             }
     }
+
+    private var currentImageSize: PreviewSize? {
+        displayedImage.map { PreviewSize(width: $0.width, height: $0.height) }
+    }
+
+    private func applyZoom(_ proposed: PreviewZoomTransform) {
+        guard let viewportSize, let currentImageSize else { return }
+        zoomTransform = PreviewZoomGeometry.clamped(
+            proposed, imageSize: currentImageSize, viewportSize: viewportSize
+        )
+    }
+
+    private func updateViewport(_ size: PreviewZoomSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        guard viewportSize != size else { return }
+        viewportSize = size
+        activeZoomGesture = nil
+        magnificationStart = nil
+        panStart = nil
+        model.zoomDidChange()
+        if let currentImageSize {
+            zoomTransform = PreviewZoomGeometry.clamped(
+                zoomTransform, imageSize: currentImageSize, viewportSize: size
+            )
+        }
+        scheduleDetailRender()
+    }
+
+    private func resetZoom() {
+        holdingOriginal = false
+        zoomTransform = .fit
+        magnificationStart = nil
+        panStart = nil
+        activeZoomGesture = nil
+        model.zoomDidChange()
+    }
+
+    private func scheduleDetailRender() {
+        guard activeZoomGesture == nil, !holdingOriginal else { return }
+        let plan: PreviewZoomDetailPlan?
+        if zoomTransform.scale >= PreviewZoomGeometry.detailThresholdScale,
+           model.framedImage == nil,
+           let viewportSize,
+           let gradedImage = model.gradedImage,
+           let sourceSize = model.sourceSize {
+            plan = PreviewZoomGeometry.detailPlan(
+                transform: zoomTransform,
+                imageSize: PreviewSize(
+                    width: gradedImage.width, height: gradedImage.height
+                ),
+                sourceSize: sourceSize,
+                viewportSize: viewportSize,
+                displayScale: Double(displayScale)
+            )
+        } else {
+            plan = nil
+        }
+        model.zoomDidSettle(plan)
+    }
+}
+
+private struct PreviewMagnificationStart {
+    let transform: PreviewZoomTransform
+    let anchor: PreviewZoomPoint
+}
+
+private enum ActivePreviewZoomGesture {
+    case pinch
+    case pan
 }

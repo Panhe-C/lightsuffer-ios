@@ -1332,8 +1332,9 @@ public enum AdvancedParams {
         specs.append(choice(
             "settings.rgb_to_raw_method", "settings.rgbToRawMethod",
             .settings, "Spectral upsampling",
-            choices: ["hanatos2025"],
-            note: "Only 'hanatos2025' is ported; the engine rejects 'mallett2019'.",
+            choices: ["hanatos2025", "mallett2019"],
+            note: "Both methods run on CPU; the app selects CPUBackend for " +
+                "mallett2019 because render plans and Metal implement hanatos2025 only.",
             get: { $0.settings.rgbToRawMethod },
             set: { $0.settings.rgbToRawMethod = $1 }
         ))

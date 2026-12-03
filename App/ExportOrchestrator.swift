@@ -20,12 +20,92 @@ import Metal
 struct ExportRenderResult: @unchecked Sendable {
     /// The framed image: the grade with its border.
     let image: CGImage
-    /// The encoded JPEG or HEIC bytes.
+    /// The encoded JPEG, HEIC or TIFF bytes.
     let data: Data
     /// The number of tiles the frame was rendered with.
     let tileCount: Int
     /// The backend that rendered the tiles.
     let backendName: String
+}
+
+/// Full-frame storage at the precision selected by the output format. Only one
+/// of the two component arrays is allocated. Both use the same generic crop /
+/// stitch helpers and tightly packed RGBRGB… layout.
+private struct ExportStitchedPixels {
+    let width: Int
+    let height: Int
+    let bitDepth: ExportBitDepth
+    var bytes: [UInt8]
+    var words: [UInt16]
+
+    init(plan: ExportPlan, format: ExportFormat) {
+        width = plan.imageWidth
+        height = plan.imageHeight
+        bitDepth = format.bitDepth
+        let count = width * height * 3
+        switch bitDepth {
+        case .eight:
+            bytes = [UInt8](repeating: 0, count: count)
+            words = []
+        case .sixteen:
+            bytes = []
+            words = [UInt16](repeating: 0, count: count)
+        }
+    }
+
+    mutating func stitch(rendered: RGBImage, tile: ExportTile) throws {
+        let interiorRect = ExportPixelRect(
+            x: tile.cropX,
+            y: tile.cropY,
+            width: tile.outputRect.width,
+            height: tile.outputRect.height
+        )
+        switch bitDepth {
+        case .eight:
+            let encoded = try SRGBPixelBuffer(encodedSRGB: rendered)
+            let interior = try ExportImageBuffer.crop(
+                rgb: encoded.rgb,
+                width: encoded.width,
+                height: encoded.height,
+                to: interiorRect
+            )
+            try ExportImageBuffer.stitch(
+                rgb: interior,
+                into: &bytes,
+                width: width,
+                height: height,
+                at: tile.outputRect
+            )
+        case .sixteen:
+            let encoded = try SRGB16PixelBuffer(encodedSRGB: rendered)
+            let interior = try ExportImageBuffer.crop(
+                rgb: encoded.rgb,
+                width: encoded.width,
+                height: encoded.height,
+                to: interiorRect
+            )
+            try ExportImageBuffer.stitch(
+                rgb: interior,
+                into: &words,
+                width: width,
+                height: height,
+                at: tile.outputRect
+            )
+        }
+    }
+
+    func makeImage() throws -> CGImage {
+        switch bitDepth {
+        case .eight:
+            return try CGImagePixels.makeImage(
+                from: SRGBPixelBuffer(width: width, height: height, rgb: bytes)
+            )
+        case .sixteen:
+            return try CGImagePixels.makeImage(
+                from: SRGB16PixelBuffer(width: width, height: height, rgb: words)
+            )
+        }
+    }
 }
 
 enum ExportOrchestratorError: LocalizedError {
@@ -38,9 +118,11 @@ enum ExportOrchestratorError: LocalizedError {
 
 /// The backend of the export.
 ///
-/// The Metal port of the engine is preferred; the CPU reference is used when
-/// there is no Metal device and as the last resort when the GPU cannot run a
-/// tile.
+/// The Metal port of the engine is preferred for methods implemented by the
+/// render plan. Mallett–Yuksel 2019 and unknown methods select the CPU before
+/// any plan is built; the CPU then either runs Mallett–Yuksel or rejects the
+/// unknown name. The CPU reference is also used when there is no Metal device
+/// and as the last resort when the GPU cannot run a tile.
 private final class ExportBackend {
     private var metal: MetalBackend?
     private var cpu: CPUBackend?
@@ -48,11 +130,14 @@ private final class ExportBackend {
     /// The name of the backend that renders the tiles.
     private(set) var name: String
 
-    init() {
+    init(params: PipelineParams) {
+        // Never let a CPU-only method enter FilmRenderPlan.build / Metal.
+        // Unknown methods take the same route and fail loudly in FilmPipeline.
         // A Metal device alone is not enough: MetalBackend can return nil for
         // a missing command queue and can report a shader compilation error
-        // through initializationError.  Both cases select the CPU reference.
-        if let device = MTLCreateSystemDefaultDevice(),
+        // through initializationError. Both cases select the CPU reference.
+        if FilmRenderPlan.supportsRGBToRawMethod(params.settings.rgbToRawMethod),
+           let device = MTLCreateSystemDefaultDevice(),
            let backend = MetalBackend(device: device),
            backend.initializationError == nil {
             metal = backend
@@ -175,8 +260,8 @@ enum ExportOrchestrator {
         )
         try cancellation.check()
 
-        let backend = ExportBackend()
-        var stitched = [UInt8](repeating: 0, count: plan.imageWidth * plan.imageHeight * 3)
+        let backend = ExportBackend(params: params)
+        var stitched = ExportStitchedPixels(plan: plan, format: request.format)
 
         for (index, tile) in plan.tiles.enumerated() {
             try cancellation.check()
@@ -206,25 +291,9 @@ enum ExportOrchestrator {
 
             // The interior of the tile is copied into the stitched frame; the
             // overlap is discarded, so the interiors cover the frame exactly.
-            let encoded = try SRGBPixelBuffer(encodedSRGB: rendered)
-            let interior = try ExportImageBuffer.crop(
-                rgb: encoded.rgb,
-                width: encoded.width,
-                height: encoded.height,
-                to: ExportPixelRect(
-                    x: tile.cropX,
-                    y: tile.cropY,
-                    width: tile.outputRect.width,
-                    height: tile.outputRect.height
-                )
-            )
-            try ExportImageBuffer.stitch(
-                rgb: interior,
-                into: &stitched,
-                width: plan.imageWidth,
-                height: plan.imageHeight,
-                at: tile.outputRect
-            )
+            // TIFF quantizes these already encoded-sRGB floats to 16 bits;
+            // JPEG/HEIC retain the established 8-bit display conversion.
+            try stitched.stitch(rendered: rendered, tile: tile)
         }
 
         try cancellation.check()
@@ -236,8 +305,7 @@ enum ExportOrchestrator {
                 totalTiles: plan.tiles.count
             )
         )
-        let pixels = try SRGBPixelBuffer(width: plan.imageWidth, height: plan.imageHeight, rgb: stitched)
-        let grade = try CGImagePixels.makeImage(from: pixels)
+        let grade = try stitched.makeImage()
         // The border only adds margins: the picture itself is never cropped
         // and never resampled.
         let layout = try request.borderLayout(photoW: plan.imageWidth, photoH: plan.imageHeight)

@@ -22,12 +22,77 @@ xcodebuild -project LightSuffer.xcodeproj \
 ```
 
 Open `LightSuffer.xcodeproj` after generation to run the app.  The deployment
-target is iOS 17.  There are no app UI tests in this slice; the platform-neutral
-helper tests run through SwiftPM:
+target is iOS 17.  The platform-neutral helper tests run through SwiftPM:
 
 ```bash
 swift test --build-system native --filter LightSufferPreviewTests
 ```
+
+## UI smoke tests (macOS / iOS Simulator)
+
+`project.yml` also generates the `LightSufferUITests` XCUITest target and adds
+it to the `LightSuffer` scheme's Test action.  Generate the project, choose an
+available iPhone UDID, and run the same unsigned simulator test action as CI:
+
+```bash
+xcodegen generate --spec project.yml
+xcrun simctl list devices available
+UDID="paste-an-available-iPhone-UDID"
+xcodebuild test \
+  -project LightSuffer.xcodeproj \
+  -scheme LightSuffer \
+  -destination "id=${UDID}" \
+  CODE_SIGNING_ALLOWED=NO \
+  -resultBundlePath ui-tests.xcresult
+```
+
+Alternatively, open the generated project in Xcode, select an iPhone Simulator
+and use **Product → Test**.  An existing `ui-tests.xcresult` must be removed
+before repeating the command-line action.  CI queries
+`xcrun simctl list devices available -j`, selects the first available iPhone,
+prints its name and UDID, and uploads a zipped result bundle on failure.
+
+The tests cover the empty state and picker button, a completed injected-image
+preview, a film change and re-render, double-tap zoom and long-press compare,
+the Adjustments and advanced sheets, the film strip, and a TIFF **Share** export
+with dismissal of the system activity sheet.  They never tap the Photos export
+button and therefore do not request Photos authorization.  The default hanatos2025 backend selection is unchanged: simulator Metal is
+used when its device and shaders initialize, otherwise the existing CPU
+reference is used. A Mallett2019 request always selects the CPU reference.
+No test-only grain sampler or numerical threshold is introduced.
+
+The `empty-state`, `film-picker`, `export.panel` and `export.share.sheet`
+container identifiers use `.accessibilityElement(children: .contain)`, as do the
+parameter sheets, so a container cannot replace its descendants' identifiers in
+the accessibility tree. The TIFF menu step prefers `export.format.tiff`; if a
+Simulator exposes only the opened Menu's buttons, it taps the button labelled
+`TIFF` (`ExportFormat.tiff.displayName`) instead. Both paths must leave the
+`export-format` menu label containing `TIFF` before the test taps **Share**.
+
+The activity controller's completion handler clears `model.shareItem` on the
+main queue, so completing or cancelling an activity also tears down SwiftUI's
+sheet state instead of leaving a stale wrapper. The share sheet offers medium
+and large detents, leaving a dimmed region that can dismiss it. The UI smoke
+test targets UIKit's `ActivityListView` rather than that wrapper and tries, in
+order, a Close/Cancel control, a fast downward swipe and a tap in that dimmed
+region. These presentation and accessibility behaviours remain Apple-only and
+require Simulator CI; no physical-device share-sheet run is claimed here.
+
+For deterministic launches without the Photos picker, the test target supplies
+the launch argument `-UITestImage`.  Only that argument activates the bundled
+`App/Resources/UITestImage.jpg` (160 × 120, 5,221 bytes, embedded sRGB ICC
+profile); ordinary launches still show the empty state.  The injected bytes go
+through the same `PhotoDecoder`, `PreviewSession` and Metal/CPU renderer as a
+picked JPEG.  Regenerate the deliberately tiny source with Pillow:
+
+```bash
+python3 tools/gen_ui_test_image.py
+```
+
+These are XCUITests, not Linux tests: Linux cannot compile `App/`, `UITests/`,
+SwiftUI/UIKit or Metal.  Simulator CI coverage is not a physical-device run;
+device Metal behaviour, real Photos/share interactions, RAW colour accuracy and
+large-photo export memory remain unverified here.
 
 ## Preview path
 
@@ -56,14 +121,62 @@ swift test --build-system native --filter LightSufferPreviewTests
    generation; only the newest completed render can be published. WB / input
    colour changes also re-decode the retained original bytes before rendering.
    The injected session scheduler is tested on Linux without sleeps.
-6. The app creates `MetalBackend(device:)` from
-   `MTLCreateSystemDefaultDevice()`.  A missing device, a failable initializer
+6. For `hanatos2025`, the app creates `MetalBackend(device:)` from
+   `MTLCreateSystemDefaultDevice()`. A missing device, a failable initializer
    result, or a non-nil `initializationError` selects `CPUBackend` instead.
-   Backend creation and rendering happen off the main actor.  A render error is
-   shown in the view rather than crashing the app.
+   `FilmRenderPlan.supportsRGBToRawMethod` is checked **before** Metal device
+   creation: `mallett2019` always selects `CPUBackend`, and an unknown method
+   also takes that route so `FilmPipeline` can reject it loudly. Thus a
+   Mallett request never reaches `FilmRenderPlan.build` or accidentally runs
+   the hanatos2025 kernels. Backend creation and rendering happen off the main
+   actor. A render error is shown in the view rather than crashing the app.
 7. The encoded-sRGB output is clamped to display bytes and shown letterboxed above
    the compact bottom film strip.  Press/hold displays the original scaled photo;
    releasing restores the grade.
+
+### Pinch, pan, compare and zoom detail
+
+The main preview supports **1×–8×** anchored pinch zoom (`MagnifyGesture`).
+Fit (1×) is the minimum. Dragging pans only above 1×, and the shared geometry
+clamps both axes so no image edge can be dragged inside the viewport; an axis
+that still fits remains centred. A double tap (`SpatialTapGesture`) animates to
+2× around the tapped location, or back to fit when already zoomed. Choosing a
+new photo immediately restores fit. The `preview.image` accessibility
+identifier, label, zoom value and gesture hint are attached to the main image;
+the transient detail overlay is accessibility-hidden.
+
+A 350 ms long press still reveals the original, at 1× and while zoomed, with
+the same scale and offset as the grade. Releasing restores the grade. Pinch,
+pan, double tap and the sequenced long-press/drag compare gesture are composed
+on one clipped viewport. Starting pinch or pan cancels compare; a drag large
+enough to pan also cancels a pending long press, and once compare is held its
+original is not replaced by the detail overlay.
+
+At **2× or more**, gesture end starts a separate **300 ms** zoom-detail
+debounce. `PreviewZoomGeometry` maps the visible aspect-fit viewport (including
+letterboxing and pan) to an EXIF-upright integer source crop. The app decodes
+that crop from the retained original bytes through the same Image I/O /
+CIRAWFilter and floating-point ColorSync policy, renders it at the display
+pixel density with a **2048 px long-edge cap**, and places it over the exact
+source rectangle. The normal 1280 px preview remains underneath while decoding
+and rendering, and remains the fallback if detail rendering fails. A separate
+zoom generation cancels stale work on every transform, photo, look, input or
+border change. RAW detail can still require a full-sensor demosaic internally;
+only the floating-point output bitmap and engine render are crop-sized.
+
+The detail render uses the existing Metal/CPU preview backend and the frozen
+whole-preview auto-exposure metering, never a newly metered crop. A virtual
+whole-frame reference size and `ExportSpatialPolicy.parametersForTile` preserve
+physical pixel size at the higher sampling density. No engine source, grain
+sampler or numerical gate changes. Detail is deliberately disabled while an
+export border is shown, because that framed canvas is not a direct source-photo
+rectangle; pinch/pan/compare still work with the scaled base preview.
+
+`PreviewZoomGeometry` is Foundation-only and Linux-tested for scale/offset
+clamping, aspect-fit letterboxing, source-edge limits, anchored pinch and double
+tap, source/view round trips, integer crop bounds and the 2048 px cap. SwiftUI
+gesture behaviour, Core Image crop orientation, actual detail sharpness and
+Metal execution are not exercised by those Linux tests.
 
 The basic sheet maps AE/metering to `camera.autoExposure` and
 `camera.autoExposureMethod`, camera EV to `camera.exposureCompensationEV`, grain/halation
@@ -111,6 +224,17 @@ The whole parameter surface of the engine is exposed in its **own sheet**, opene
 from the last section of the Adjustments sheet.  Nothing of it is on the main
 film-strip screen, and it does not replace the basic EV / grain / halation
 controls.
+
+The advanced `.sheet` is attached to the Adjustments sheet's own
+`NavigationStack`, not to `ContentView`: dismissing **Close** therefore returns
+to Adjustments instead of attempting a second presentation from the main view.
+Both `advanced.panel` and `adjustments.sheet` are identifiers on accessibility
+containers using `.accessibilityElement(children: .contain)`, rather than on a
+`Form`, so XCUITest can find them without hiding their toolbar buttons. If a
+share-only export finishes while either parameter sheet is open, its share item
+is retained and the activity sheet is deferred until both are closed. Linux
+validation of this fix is Swift parsing only; nested presentation and the
+accessibility tree require macOS/iOS Simulator CI, with no device run claimed.
 
 ### The catalog
 
@@ -194,10 +318,12 @@ session, but clearing advanced overrides does not change the basic AE toggle.
 
 Nothing that the engine does not support is offered as if it worked:
 
+- the advanced **spectral upsampling** control offers `hanatos2025` and
+  `mallett2019`. Both are implemented by `FilmPipeline`; Mallett preview,
+  zoom-detail and export rendering use the CPU fallback because plans/Metal
+  implement hanatos2025 only;
 - the **viewer / workflow** group is shown disabled: these controls have no
   App implementation yet;
-- the **spectral upsampling** only offers `hanatos2025` (`mallett2019` is not
-  ported and the engine would throw);
 - the **input gamut compression** only offers `xy` (`oklch` is not ported: the
   engine would pass the input through unchanged);
 - the **output gamut compression** only offers `cam16ucs` and `off` (any other
@@ -324,8 +450,9 @@ a second decode of the 1280 px input.
 actor.
 
 1. `ExportRequest` is an immutable snapshot of the look, the adjustments, the
-   border, the format (JPEG by default, HEIC on request), the quality (0.92),
-   the EXIF orientation and the input settings of the source.
+   border, the format (JPEG by default, with HEIC and TIFF available), the
+   lossy quality (0.92, ignored for TIFF), the EXIF orientation and the input
+   settings of the source.
    `pipelineParams()` reuses `PreviewLook.pipelineParams`, so the export is the
    **same** grade and input-space tagging as the preview, with the **fast**
    grain sampler (`GrainSampler.fast`).
@@ -341,21 +468,60 @@ actor.
    rendered with `ExportSpatialPolicy.parametersForTile` (which scales the film
    format of the tile so that the physical size of a pixel is the one of the
    full frame) and cropped back to its interior with `tile.cropX`/`tile.cropY`.
-   The tiles are stitched with `ExportImageBuffer` (the interleaved
-   `RGBRGB…` layout of `FilmPhysics.RGBImage` and its display bytes).
+   The tiles are stitched with `ExportImageBuffer` in the interleaved
+   `RGBRGB…` layout. JPEG/HEIC quantize to UInt8 as before; TIFF instead packs
+   the already encoded-sRGB tile floats to UInt16 before cropping/stitching.
 5. The stitched frame is framed by `FramedImageRenderer.renderFull`: the border
    only adds margins around the picture.  The picture is **never cropped and
    never resampled** to make room for a border.
-6. `ExportImageEncoder` writes a JPEG or a HEIC.  The pixels are already
+6. `ExportImageEncoder` writes JPEG, HEIC or TIFF. The pixels are already
    EXIF-upright, so every orientation tag is reset to **1** and the other
-   metadata groups (EXIF, GPS, IPTC, …) are carried through; only the
-   dimensions and the read-only container keys are regenerated.
-7. `PhotoLibraryWriter` saves the file in the photo library with the
-   **add-only** authorization (`PHAccessLevel.addOnly`,
-   `requestAuthorization(for: .addOnly)`, `PHAssetCreationRequest`).  The app
-   never asks for the read access of the library.  A refusal of the
-   authorization and a failure of the save are shown as an error; they never
-   crash the app.
+   metadata groups (EXIF, GPS, IPTC, …) are carried through for every format;
+   only the dimensions and the read-only container keys are regenerated. TIFF
+   uses `public.tiff`, the `.tiff` extension, `image/tiff`, and TIFF compression
+   tag **5 (LZW)**. It never receives
+   `kCGImageDestinationLossyCompressionQuality`.
+7. The encoded bytes are also written to an app-owned directory below
+   `FileManager.default.temporaryDirectory`, under a name such as
+   `LightSuffer-Kodak-Portra-400-20261202-143005.tiff`. Starting the next
+   export removes old files from that app-owned directory only.
+8. **Export** sends the actual encoded data to `PhotoLibraryWriter`, which saves
+   it with **add-only** authorization (`PHAccessLevel.addOnly`,
+   `requestAuthorization(for: .addOnly)`, `PHAssetCreationRequest`). The app
+   never asks for read access. TIFF is submitted as `public.tiff`; Photos
+   refusal/failure is shown as an error and never triggers a silent conversion.
+   **Share** instead skips Photos entirely and opens a
+   `UIActivityViewController` for the temporary file URL. It therefore needs no
+   Photos permission. Every successful destination also leaves a **Share
+   exported file** `ShareLink`, so a saved Photos export can be shared again
+   without rerendering or another authorization request.
+
+### TIFF precision and sharing
+
+TIFF is a **16-bit-per-component, encoded-sRGB RGBA** export, including when a
+border is selected: `CGImagePixels` creates a 16-bit sRGB CGImage and
+`FramedImageRenderer` chooses a matching 16-bit canvas rather than quantizing
+the grade through its 8-bit JPEG/HEIC canvas. The engine output already has the
+sRGB transfer function applied, so packing does not apply it a second time.
+Finite out-of-range components clamp at this output boundary and values round
+to the nearest UInt16. NaN and either infinity throw
+`SRGB16PixelBufferError.nonFiniteComponent`; no non-finite component is skipped,
+replaced or masked in this new path. JPEG and HEIC retain their existing 8-bit
+path and 0.92 lossy-quality policy.
+
+`ExportShareFile` supplies Linux-tested POSIX timestamp naming, path-safe film
+names, encoded-byte preservation and old-file cleanup. The actual activity
+controller receives a file URL—not a reconstructed UIImage—so the receiving app
+gets the encoded metadata, filename, extension and image type. The accessibility
+identifiers include `export.share`, `export.share.completed` and
+`export.format.tiff` (as well as the corresponding dynamic identifiers for the
+other formats).
+
+Linux tests verify these platform-neutral policies and the UInt16 crop/stitch
+and packing operations. They do **not** run Image I/O, verify a TIFF's encoded
+LZW/bit depth with a decoder, submit TIFF to Photos, build SwiftUI/UIKit, or
+exercise a real share sheet. Those Apple-only paths still require Xcode and
+device/Simulator acceptance.
 
 ### The device budget
 
@@ -373,10 +539,16 @@ pixel, the input, the read-back of the output and the CPU side copies).  A
 frame that fits both limits is rendered in **one pass**; a bigger frame is
 rendered with the overlapped tiles of the planner.
 
-The Metal port of the engine is preferred (`MetalBackend(device:)` with a
-device, a non-nil backend and no `initializationError`, the same rules as the
-preview).  The CPU reference is used when there is no Metal device, and as the
-last resort when the GPU cannot run a tile.
+The Metal port of the engine is preferred for `hanatos2025`
+(`MetalBackend(device:)` with a device, a non-nil backend and no
+`initializationError`, the same rules as the preview). `ExportBackend` receives
+the resolved parameters before it chooses a backend. When
+`FilmRenderPlan.supportsRGBToRawMethod` is false (`mallett2019`, or an unknown
+name that the CPU will reject), it creates `CPUBackend` immediately and never
+calls `FilmRenderPlan.build` / Metal. The CPU reference is also used when there
+is no Metal device, and as the last resort when the GPU cannot run a hanatos
+tile. All tiles of one export therefore use the requested method; there is no
+silent hanatos substitution.
 
 ### The cancellation
 
@@ -415,9 +587,15 @@ real `PipelineParams` field, the unported paths are listed and never applied),
 the inventory, the defaults of a fresh session, the apply order, the reset and
 the guards of the unported algorithms.
 They do **not** execute CIRAWFilter, ColorSync, Metal or SwiftUI and do not
-verify a real device. No preview ΔE or RAW colour accuracy has been measured on
-a device in this step, and the SwiftUI sheet of the advanced panel has not been
-exercised on a device either.
+verify a real device. `Mallett2019Tests` validates the CPU engine against
+upstream on Linux, but the App's new backend-selection branches and SwiftUI
+choice control require macOS/iOS build and Simulator/device acceptance. No
+preview ΔE or RAW colour accuracy has been measured on a device in this step,
+and the SwiftUI sheet of the advanced panel has not been exercised on a device
+either. The new pinch/pan/double-tap/compare composition,
+Core Image crop orientation and zoom-detail overlay likewise require macOS/iOS
+build and device or Simulator acceptance; this Linux step verifies only their
+platform-neutral geometry.
 
 ### Local acceptance (2026-11-13)
 

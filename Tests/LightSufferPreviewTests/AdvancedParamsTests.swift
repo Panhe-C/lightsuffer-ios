@@ -203,14 +203,15 @@ final class AdvancedParamsTests: XCTestCase {
 
         var settings = AdvancedOverrides()
         XCTAssertTrue(settings.set(.choice("hanatos2025"), for: "settings.rgb_to_raw_method"))
-        XCTAssertFalse(settings.set(.choice("mallett2019"), for: "settings.rgb_to_raw_method"))
+        XCTAssertTrue(settings.set(.choice("mallett2019"), for: "settings.rgb_to_raw_method"))
+        XCTAssertFalse(settings.set(.choice("not-a-method"), for: "settings.rgb_to_raw_method"))
 
         // The refused names never reach the engine, even when they are
         // forced into the overrides.
         let refused = AdvancedOverrides(values: [
             "io.input_gamut_compress.algorithm": .choice("oklch"),
             "io.output_gamut_compress.algorithm": .choice("aces_rgc"),
-            "settings.rgb_to_raw_method": .choice("mallett2019"),
+            "settings.rgb_to_raw_method": .choice("not-a-method"),
         ])
         var params = try PreviewLook.pipelineParams(for: PreviewLook.defaultLook)
         let report = AdvancedParams.apply(refused, to: &params)

@@ -38,12 +38,14 @@ spektrafilm — profile and spectral data (and derivatives)
     The film and print profile JSON files in
     Sources/FilmPhysics/Resources/profiles/ are unmodified copies of the
     profile data bundled with spektrafilm (commit 3bb2c2d). The spectral
-    resources in Sources/FilmPhysics/Resources/spectral/ (the hanatos 2025
-    irradiance spectra, the CIE 1931 2° colour matching functions and the
-    standard illuminant spectra) and the neutral print filter database in
+    resources in Sources/FilmPhysics/Resources/spectral/ derived from those
+    profiles and upstream tables (the hanatos 2025 irradiance spectra, the
+    CIE 1931 2° colour matching functions and the standard illuminant
+    spectra) and the neutral print filter database in
     Sources/FilmPhysics/Resources/filters/ are packed from the same upstream
     tree. Every derivative of that data (for example the reference fixtures
-    in Tests/FilmPhysicsTests/Fixtures/) is covered by the same licence.
+    in Tests/FilmPhysicsTests/Fixtures/) is covered by the same licence. The
+    Mallett–Yuksel basis has the separate upstream attribution below.
 
     The full licence text and the attribution requirements are in
     SPEKTRAFILM_LICENSE.txt at the root of this repository.
@@ -52,6 +54,26 @@ spektrafilm — profile and spectral data (and derivatives)
     (https://github.com/andreavolpato/spektrafilm), preserve the licence and
     remain CC BY-SA 4.0. Modifications must be noted; see
     Sources/FilmPhysics/Resources/CHANGELOG.txt.
+
+--------------------------------------------------------------------------
+Mallett–Yuksel 2019 sRGB basis (colour-science)
+--------------------------------------------------------------------------
+
+    Sources/FilmPhysics/Resources/spectral/mallett2019_basis_srgb.f64 is the
+    colour-science table MSDS_BASIS_FUNCTIONS_sRGB_MALLETT2019, obtained
+    through spektrafilm.utils.spectral_upsampling.MALLETT2019_BASIS at commit
+    3bb2c2d and packed as 81 x 3 little-endian float64 values. Its samples
+    are bit-identical to upstream; no spectral values were invented.
+
+    Copyright 2013 Colour Developers
+    https://colour-science.org/
+    Licensed under BSD-3-Clause. The complete copyright, conditions and
+    disclaimer are reproduced in COLOUR_SCIENCE_LICENSE.txt.
+
+    Method and data citation:
+    Ian Mallett and Cem Yuksel, "Spectral Primary Decomposition for Rendering
+    with sRGB Reflectance", Eurographics Symposium on Rendering - DL-only and
+    Industry Track, 2019. https://doi.org/10.2312/SR.20191216
 
 --------------------------------------------------------------------------
 

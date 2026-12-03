@@ -45,6 +45,7 @@ struct AdvancedParametersView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }
+                        .accessibilityIdentifier("advanced.close")
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Reset all") { model.resetAdvancedOverrides() }
@@ -54,6 +55,8 @@ struct AdvancedParametersView: View {
             }
             .onAppear { model.refreshAdvancedParameters() }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("advanced.panel")
         .presentationDetents([.large])
     }
 

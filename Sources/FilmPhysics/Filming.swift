@@ -49,6 +49,23 @@ public enum Filming {
         )
     }
 
+    /// The raw sensor response of the negative using Mallett–Yuksel 2019.
+    ///
+    /// Upstream reference: the `"mallett2019"` branch of
+    /// `FilmingStage._rgb_to_film_raw`.
+    public static func rawFromRGB(
+        rgb: [Double],
+        upsampling: Mallett2019SpectralUpsampling,
+        colourspace: RGBColourspace,
+        applyCCTFDecoding: Bool
+    ) -> [Double] {
+        upsampling.rawFromRGB(
+            rgb: rgb,
+            colourspace: colourspace,
+            applyCCTFDecoding: applyCCTFDecoding
+        )
+    }
+
     /// The log exposure of the negative.
     ///
     /// Upstream reference:
@@ -161,20 +178,69 @@ public enum Filming {
         exposureCompensationEV: Double = 0.0,
         printExposureCompensation: Bool = true
     ) -> (midgray: [Double], compensated: [Double]?) {
+        densitySpectralMidgray(
+            film: film,
+            gammaFactor: gammaFactor,
+            exposureCompensationEV: exposureCompensationEV,
+            printExposureCompensation: printExposureCompensation
+        ) { value in
+            rawFromRGB(
+                rgb: [value, value, value],
+                lut: lut,
+                colourspace: .sRGB,
+                applyCCTFDecoding: false,
+                referenceIlluminant: referenceIlluminant
+            )
+        }
+    }
+
+    /// The Mallett–Yuksel 2019 form of the print-balance reference.
+    ///
+    /// The patch still uses the helper's upstream defaults: linear sRGB with
+    /// no CCTF decoding, irrespective of the camera image's input colours.
+    public static func densitySpectralMidgray(
+        film: Profile,
+        upsampling: Mallett2019SpectralUpsampling,
+        gammaFactor: Double = 1.0,
+        exposureCompensationEV: Double = 0.0,
+        printExposureCompensation: Bool = true
+    ) -> (midgray: [Double], compensated: [Double]?) {
+        densitySpectralMidgray(
+            film: film,
+            gammaFactor: gammaFactor,
+            exposureCompensationEV: exposureCompensationEV,
+            printExposureCompensation: printExposureCompensation
+        ) { value in
+            rawFromRGB(
+                rgb: [value, value, value],
+                upsampling: upsampling,
+                colourspace: .sRGB,
+                applyCCTFDecoding: false
+            )
+        }
+    }
+
+    /// Develops the 0.184 reference patch and its exposure-compensated
+    /// variant with the selected camera upsampling method.
+    private static func densitySpectralMidgray(
+        film: Profile,
+        gammaFactor: Double,
+        exposureCompensationEV: Double,
+        printExposureCompensation: Bool,
+        rawFromRGB: (Double) -> [Double]
+    ) -> (midgray: [Double], compensated: [Double]?) {
         let midgray = densitySpectralOfPatch(
             value: 0.184,
             film: film,
-            lut: lut,
-            referenceIlluminant: referenceIlluminant,
-            gammaFactor: gammaFactor
+            gammaFactor: gammaFactor,
+            rawFromRGB: rawFromRGB
         )
         guard printExposureCompensation else { return (midgray, nil) }
         let compensated = densitySpectralOfPatch(
             value: 0.184 * pow(2.0, exposureCompensationEV),
             film: film,
-            lut: lut,
-            referenceIlluminant: referenceIlluminant,
-            gammaFactor: gammaFactor
+            gammaFactor: gammaFactor,
+            rawFromRGB: rawFromRGB
         )
         return (midgray, compensated)
     }
@@ -186,17 +252,10 @@ public enum Filming {
     private static func densitySpectralOfPatch(
         value: Double,
         film: Profile,
-        lut: HanatosTCLUT,
-        referenceIlluminant: Chromaticity,
-        gammaFactor: Double
+        gammaFactor: Double,
+        rawFromRGB: (Double) -> [Double]
     ) -> [Double] {
-        let raw = rawFromRGB(
-            rgb: [value, value, value],
-            lut: lut,
-            colourspace: .sRGB,
-            applyCCTFDecoding: false,
-            referenceIlluminant: referenceIlluminant
-        )
+        let raw = rawFromRGB(value)
         // The upstream helper uses log10(raw + 1e-10) (without clamping).
         let logRaw = raw.map { log10($0 + 1e-10) }
         let densityCMY = DensityCurves.interpolateExposureToDensity(

@@ -204,6 +204,24 @@ func makePipelineParams(
             ReinhardKnee(threshold: $0[0], limit: $0[1], power: $0[2])
         }
     )
+    var settingsSpec = SettingsParams()
+    if let settings = params["settings"] {
+        if let value = settings["rgb_to_raw_method"]?.string { settingsSpec.rgbToRawMethod = value }
+        if let value = settings["apply_hanatos2025_adaptation_window"]?.bool {
+            settingsSpec.applyHanatos2025AdaptationWindow = value
+        }
+        if let value = settings["apply_hanatos2025_adaptation_surface"]?.bool {
+            settingsSpec.applyHanatos2025AdaptationSurface = value
+        }
+        if let value = settings["spectral_gaussian_blur"]?.double {
+            settingsSpec.spectralGaussianBlur = value
+        }
+        if let value = settings["use_enlarger_lut"]?.bool { settingsSpec.useEnlargerLUT = value }
+        if let value = settings["use_scanner_lut"]?.bool { settingsSpec.useScannerLUT = value }
+        if let value = settings["neutral_print_filters_from_database"]?.bool {
+            settingsSpec.neutralPrintFiltersFromDatabase = value
+        }
+    }
 
     return PipelineParams(
         film: film,
@@ -308,6 +326,7 @@ func makePipelineParams(
             inputGamutCompress: inputSpec,
             outputGamutCompress: outputSpec,
             scanFilm: try XCTUnwrap(io["scan_film"]?.bool, file: file, line: line)
-        )
+        ),
+        settings: settingsSpec
     )
 }

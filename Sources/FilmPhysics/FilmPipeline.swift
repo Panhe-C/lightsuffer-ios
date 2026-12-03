@@ -289,7 +289,7 @@ public struct IOParams: Equatable, Sendable {
 ///
 /// Upstream reference: `spektrafilm.runtime.params_schema.SettingsParams`.
 public struct SettingsParams: Equatable, Sendable {
-    /// The RGB to raw method (`"hanatos2025"`).
+    /// The RGB to raw method (`"hanatos2025"` or `"mallett2019"`).
     public var rgbToRawMethod: String
     /// Whether the hanatos 2025 band pass window is applied.
     public var applyHanatos2025AdaptationWindow: Bool
@@ -424,8 +424,12 @@ public struct FilmPipeline {
 
     /// The parameters of the pipeline.
     public let params: PipelineParams
-    /// The hanatos 2025 lookup table of the film.
-    public let tcLUT: HanatosTCLUT
+    /// The hanatos 2025 lookup table of the film, or `nil` when the selected
+    /// camera method is Mallett–Yuksel 2019.
+    public let tcLUT: HanatosTCLUT?
+    /// The integrated Mallett–Yuksel 2019 conversion of the film, or `nil`
+    /// when hanatos2025 is selected.
+    public let mallett2019Upsampling: Mallett2019SpectralUpsampling?
     /// The inputs of the printing and the scanning stages.
     public let inputs: Slice1Inputs
 
@@ -435,9 +439,11 @@ public struct FilmPipeline {
     /// - Throws: `PipelineError.invalidInputs` when the parameters are not
     ///   supported by the port.
     public init(params: PipelineParams) throws {
-        guard params.settings.rgbToRawMethod == "hanatos2025" else {
+        guard params.settings.rgbToRawMethod == "hanatos2025"
+                || params.settings.rgbToRawMethod == "mallett2019" else {
             throw PipelineError.invalidInputs(
-                "the RGB to raw method '\(params.settings.rgbToRawMethod)' is not ported yet"
+                "the RGB to raw method '\(params.settings.rgbToRawMethod)' is not supported "
+                    + "(expected 'hanatos2025' or 'mallett2019')"
             )
         }
         guard RGBColourspace.named(params.io.inputColorSpace) != nil else {
@@ -496,15 +502,43 @@ public struct FilmPipeline {
 
         let dichroicFilters = ColorFilters.customDichroicFilters(wavelengths: wavelengths)
 
-        // --- the hanatos 2025 lookup table ------------------------------
-        // The table only depends on the film and on the spectral settings,
-        // so it is cached and shared by every print medium of the stock.
-        let tcLUT = try HanatosTCLUTCache.table(
-            for: params.film,
-            settings: params.settings,
-            inputGamutCompress: params.io.inputGamutCompress
-        )
+        // --- the selected camera upsampling -----------------------------
+        // The hanatos table only depends on the film and on the spectral
+        // settings, so it is cached and shared by every print medium of the
+        // stock. Mallett–Yuksel needs only nine integrated coefficients; it
+        // deliberately does not build or reuse a hanatos table.
+        let tcLUT: HanatosTCLUT?
+        let mallett2019Upsampling: Mallett2019SpectralUpsampling?
+        switch params.settings.rgbToRawMethod {
+        case "hanatos2025":
+            tcLUT = try HanatosTCLUTCache.table(
+                for: params.film,
+                settings: params.settings,
+                inputGamutCompress: params.io.inputGamutCompress
+            )
+            mallett2019Upsampling = nil
+        case "mallett2019":
+            guard let illuminant = illuminants[params.film.info.referenceIlluminant] else {
+                throw PipelineError.invalidInputs(
+                    "the illuminant '\(params.film.info.referenceIlluminant)' is not bundled "
+                        + "with the package"
+                )
+            }
+            tcLUT = nil
+            mallett2019Upsampling = try Mallett2019SpectralUpsampling(
+                sensitivity: SpectralUpsampling.linearSensitivity(of: params.film),
+                basis: Resources.mallett2019Basis(),
+                illuminant: illuminant
+            )
+        default:
+            // The guard at the top of the initializer keeps this unreachable;
+            // retain a loud failure if another method is added incompletely.
+            throw PipelineError.invalidInputs(
+                "the RGB to raw method '\(params.settings.rgbToRawMethod)' is not supported"
+            )
+        }
         self.tcLUT = tcLUT
+        self.mallett2019Upsampling = mallett2019Upsampling
 
         // --- the colour matrices ----------------------------------------
         let referenceIlluminantXY = Illuminants.chromaticity(
@@ -549,14 +583,30 @@ public struct FilmPipeline {
         ]
 
         // --- the print balance reference --------------------------------
-        let (midgray, midgrayCompensated) = Filming.densitySpectralMidgray(
-            film: params.film,
-            lut: tcLUT,
-            referenceIlluminant: referenceIlluminantXY,
-            gammaFactor: params.filmRender.densityCurveGamma,
-            exposureCompensationEV: params.camera.exposureCompensationEV,
-            printExposureCompensation: params.enlarger.printExposureCompensation
-        )
+        let printBalance: (midgray: [Double], compensated: [Double]?)
+        if let mallett2019Upsampling {
+            printBalance = Filming.densitySpectralMidgray(
+                film: params.film,
+                upsampling: mallett2019Upsampling,
+                gammaFactor: params.filmRender.densityCurveGamma,
+                exposureCompensationEV: params.camera.exposureCompensationEV,
+                printExposureCompensation: params.enlarger.printExposureCompensation
+            )
+        } else {
+            guard let tcLUT else {
+                throw PipelineError.invalidInputs("the camera upsampling method was not initialised")
+            }
+            printBalance = Filming.densitySpectralMidgray(
+                film: params.film,
+                lut: tcLUT,
+                referenceIlluminant: referenceIlluminantXY,
+                gammaFactor: params.filmRender.densityCurveGamma,
+                exposureCompensationEV: params.camera.exposureCompensationEV,
+                printExposureCompensation: params.enlarger.printExposureCompensation
+            )
+        }
+        let midgray = printBalance.midgray
+        let midgrayCompensated = printBalance.compensated
 
         // --- the digest of the film rendering ---------------------------
         // The digest of the stock has already been applied to the
@@ -680,13 +730,26 @@ public struct FilmPipeline {
         } else {
             filmInput = rgbIn
         }
-        let raw = Filming.rawFromRGB(
-            rgb: filmInput.data,
-            lut: tcLUT,
-            colourspace: inputColourSpace,
-            applyCCTFDecoding: params.io.inputCCTFDecoding,
-            referenceIlluminant: referenceIlluminantXY
-        )
+        let raw: [Double]
+        if let mallett2019Upsampling {
+            raw = Filming.rawFromRGB(
+                rgb: filmInput.data,
+                upsampling: mallett2019Upsampling,
+                colourspace: inputColourSpace,
+                applyCCTFDecoding: params.io.inputCCTFDecoding
+            )
+        } else {
+            guard let tcLUT else {
+                throw PipelineError.invalidInputs("the camera upsampling method was not initialised")
+            }
+            raw = Filming.rawFromRGB(
+                rgb: filmInput.data,
+                lut: tcLUT,
+                colourspace: inputColourSpace,
+                applyCCTFDecoding: params.io.inputCCTFDecoding,
+                referenceIlluminant: referenceIlluminantXY
+            )
+        }
         var colorReference = inputs.scanner.colorReference
         if params.io.scanFilm {
             // The black / white reference of a directly scanned slide is

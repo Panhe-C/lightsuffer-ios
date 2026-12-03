@@ -332,12 +332,28 @@ public struct FilmRenderPlan: Sendable {
 
     // MARK: - The builder
 
+    /// Whether the image-independent plan and the Metal kernels implement a
+    /// camera RGB-to-raw method.
+    ///
+    /// Mallett–Yuksel 2019 is CPU-only in this checkpoint. App backend
+    /// selection uses this predicate to choose `CPUBackend` rather than ever
+    /// evaluating a hanatos2025 plan for a Mallett–Yuksel request.
+    public static func supportsRGBToRawMethod(_ method: String) -> Bool {
+        method == "hanatos2025"
+    }
+
     /// Builds the plan of a render.
     ///
     /// - Parameter params: the parameters of the simulation (they are
     ///   digested by the pipeline, exactly like the CPU reference does).
     /// - Returns: the plan of the render.
     public static func build(params: PipelineParams) throws -> FilmRenderPlan {
+        guard supportsRGBToRawMethod(params.settings.rgbToRawMethod) else {
+            throw PipelineError.invalidInputs(
+                "render plans and Metal support only 'hanatos2025'; use CPUBackend for "
+                    + "'\(params.settings.rgbToRawMethod)'"
+            )
+        }
         let pipeline = try FilmPipeline(params: params)
         return try FilmRenderPlan(pipeline: pipeline)
     }
@@ -348,6 +364,12 @@ public struct FilmRenderPlan: Sendable {
     ///   precomputed inputs the plan reuses.
     public init(pipeline: FilmPipeline) throws {
         let params = pipeline.params
+        guard Self.supportsRGBToRawMethod(params.settings.rgbToRawMethod) else {
+            throw PipelineError.invalidInputs(
+                "render plans and Metal support only 'hanatos2025'; use CPUBackend for "
+                    + "'\(params.settings.rgbToRawMethod)'"
+            )
+        }
         guard !params.camera.autoExposure else {
             throw PipelineError.invalidInputs(
                 "resolve whole-frame auto exposure before building an image-independent render plan"
@@ -358,8 +380,13 @@ public struct FilmRenderPlan: Sendable {
         let printProfile = params.print
 
         // --- the spectral upsampling -----------------------------------
-        self.tcLUTSize = pipeline.tcLUT.size
-        self.tcLUT = pipeline.tcLUT.values.map { Float($0) }
+        guard let tcLUT = pipeline.tcLUT else {
+            throw PipelineError.invalidInputs(
+                "a hanatos2025 render plan requires the hanatos2025 lookup table"
+            )
+        }
+        self.tcLUTSize = tcLUT.size
+        self.tcLUT = tcLUT.values.map { Float($0) }
 
         guard let inputColourSpace = RGBColourspace.named(params.io.inputColorSpace) else {
             throw PipelineError.invalidInputs(

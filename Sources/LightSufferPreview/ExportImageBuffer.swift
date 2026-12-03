@@ -34,11 +34,10 @@ public enum ExportImageBufferError: LocalizedError, Equatable {
 /// the original frame exactly, so the stitched image is bit-for-bit the same
 /// picture as a single-pass render, up to the grain of the stochastic passes.
 ///
-/// Two layouts are supported: the `Double` buffer of `FilmPhysics.RGBImage`
-/// (the linear ProPhoto input of the engine and the encoded sRGB output of a
-/// tile) and the tightly packed display bytes of `SRGBPixelBuffer`.  The
-/// exporter stitches the **bytes** of the rendered tiles, so the memory of a
-/// large frame stays a quarter of the size of its `Double` buffer.
+/// The engine-side `Double` buffer of `FilmPhysics.RGBImage` (the linear
+/// ProPhoto input and encoded sRGB output of a tile) is supported alongside
+/// tightly packed UInt8 / UInt16 output components. The exporter stitches only
+/// those packed components, avoiding a full-frame `Double` output buffer.
 public enum ExportImageBuffer {
 
     /// A zeroed buffer of the given size.
@@ -96,41 +95,38 @@ public enum ExportImageBuffer {
         }
     }
 
-    // MARK: - The display bytes
+    // MARK: - The packed output components
 
-    /// Copies a rectangle out of an interleaved RGB byte buffer.
+    /// Copies a rectangle out of an interleaved RGB component buffer.
     ///
-    /// The display bytes of a stitched export are a quarter of the size of the
-    /// `Double` buffer of the same picture, so the export stitches the bytes
-    /// and keeps the `Double` buffer of the frame for the tiles only.
-    public static func crop(
-        rgb: [UInt8],
+    /// JPEG/HEIC use UInt8 display components and TIFF uses UInt16. The same
+    /// generic row copy keeps both paths in exactly the same RGBRGB… layout,
+    /// while avoiding a full-frame `Double` buffer.
+    public static func crop<Component>(
+        rgb: [Component],
         width: Int,
         height: Int,
         to rect: ExportPixelRect
-    ) throws -> [UInt8] {
+    ) throws -> [Component] {
         guard width > 0, height > 0 else { throw ExportImageBufferError.invalidDimensions }
         guard rgb.count == width * height * 3 else {
             throw ExportImageBufferError.sizeMismatch
         }
         try validate(rect, width: width, height: height)
-        var result = [UInt8](repeating: 0, count: rect.width * rect.height * 3)
-        let rowBytes = rect.width * 3
+        var result: [Component] = []
+        result.reserveCapacity(rect.width * rect.height * 3)
+        let rowComponents = rect.width * 3
         for row in 0..<rect.height {
             let source = ((rect.y + row) * width + rect.x) * 3
-            let destination = row * rowBytes
-            result.replaceSubrange(
-                destination..<(destination + rowBytes),
-                with: rgb[source..<(source + rowBytes)]
-            )
+            result.append(contentsOf: rgb[source..<(source + rowComponents)])
         }
         return result
     }
 
-    /// Copies an interleaved RGB byte tile into a destination buffer.
-    public static func stitch(
-        rgb tile: [UInt8],
-        into destination: inout [UInt8],
+    /// Copies an interleaved RGB tile into a destination component buffer.
+    public static func stitch<Component>(
+        rgb tile: [Component],
+        into destination: inout [Component],
         width: Int,
         height: Int,
         at rect: ExportPixelRect

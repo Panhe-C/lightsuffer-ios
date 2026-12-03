@@ -20,7 +20,13 @@ enum FramedImageRenderer {
         try checkSize(width: layout.outerW, height: layout.outerH)
         if layout.style == .none { return photo }
 
-        let context = try makeContext(width: layout.outerW, height: layout.outerH)
+        // A 16-bit TIFF grade must not be quantized by an 8-bit border canvas.
+        // JPEG/HEIC and all previews retain the established 8-bit context.
+        let context = try makeContext(
+            width: layout.outerW,
+            height: layout.outerH,
+            bitsPerComponent: photo.bitsPerComponent == 16 ? 16 : 8
+        )
         context.interpolationQuality = .none
         prepareTopDown(context, width: layout.outerW, height: layout.outerH)
         drawPhoto(photo, in: context, layout: layout, destinationSize: nil)
@@ -74,16 +80,23 @@ enum FramedImageRenderer {
         }
     }
 
-    private static func makeContext(width: Int, height: Int) throws -> CGContext {
+    private static func makeContext(
+        width: Int,
+        height: Int,
+        bitsPerComponent: Int = 8
+    ) throws -> CGContext {
         let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        let info = CGBitmapInfo.byteOrder32Big.union(
+        let byteOrder = bitsPerComponent == 16
+            ? CGBitmapInfo.byteOrder16Little
+            : CGBitmapInfo.byteOrder32Big
+        let info = byteOrder.union(
             CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
         )
         guard let context = CGContext(
             data: nil,
             width: width,
             height: height,
-            bitsPerComponent: 8,
+            bitsPerComponent: bitsPerComponent,
             bytesPerRow: 0,
             space: space,
             bitmapInfo: info.rawValue

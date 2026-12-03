@@ -36,6 +36,7 @@ enum PhotoDecoderError: LocalizedError {
     case missingDimensions
     case rawDemosaicUnavailable
     case rawOutputUnavailable
+    case invalidCrop
 
     var errorDescription: String? {
         switch self {
@@ -49,6 +50,8 @@ enum PhotoDecoderError: LocalizedError {
             return "This looks like a RAW, ProRAW or DNG photo, but CIRAWFilter could not open it. The file was not silently decoded as an 8-bit processed image."
         case .rawOutputUnavailable:
             return "CIRAWFilter opened this RAW photo but could not produce a scene-linear image."
+        case .invalidCrop:
+            return "The requested zoom-detail crop is outside the source photo."
         }
     }
 }
@@ -88,6 +91,89 @@ enum PhotoDecoder {
             filename: photo.source.filename,
             settings: settings ?? photo.inputSettings,
             longEdge: nil
+        )
+    }
+
+    /// Decodes one EXIF-upright crop from the retained original bytes. Core
+    /// Image receives the crop before the floating-point bitmap render, so the
+    /// bitmap allocation is the requested <=2048 px detail, not a full source
+    /// copy. RAW demosaicing itself may still process the complete sensor.
+    static func decodeCrop(
+        photo: PreparedPhoto,
+        crop: PreviewZoomPixelRect,
+        targetSize: PreviewSize,
+        settings: PhotoInputSettings
+    ) throws -> PreparedPhoto {
+        guard crop.width > 0, crop.height > 0,
+              crop.x >= 0, crop.y >= 0,
+              crop.maxX <= photo.sourceSize.width,
+              crop.maxY <= photo.sourceSize.height,
+              targetSize.width > 0, targetSize.height > 0 else {
+            throw PhotoDecoderError.invalidCrop
+        }
+        _ = try settings.resolvedInputColorSpace
+        _ = try settings.resolvedWhiteBalance()
+
+        let converted: (displayImage: CGImage, linearSRGB: RGBImage)
+        let decoder: String
+        if photo.kind.isRAW {
+            guard let filter = CIRAWFilter(
+                imageData: photo.source.data,
+                identifierHint: photo.source.typeIdentifier
+            ) else {
+                throw PhotoDecoderError.rawDemosaicUnavailable
+            }
+            try configureRAWFilter(
+                filter,
+                orientation: photo.source.orientation,
+                settings: settings
+            )
+            // Detail density is applied by the final cropped ColorSync render;
+            // retain native RAW sampling rather than the 1280 px preview scale.
+            filter.scaleFactor = 1
+            guard let output = filter.outputImage else {
+                throw PhotoDecoderError.rawOutputUnavailable
+            }
+            converted = try decodeCrop(
+                output,
+                crop: crop,
+                sourceSize: photo.sourceSize,
+                targetSize: targetSize
+            )
+            decoder = "CIRAWFilter scene-linear crop demosaic; boost, global/local tone mapping, local contrast/detail, baseline exposure and EDR are off. White balance: \(settings.whiteBalanceMode.displayName)."
+        } else {
+            guard let imageSource = CGImageSourceCreateWithData(
+                photo.source.data as CFData, nil
+            ) else {
+                throw PhotoDecoderError.unreadablePhoto
+            }
+            guard let sourceImage = CGImageSourceCreateImageAtIndex(imageSource, 0, nil),
+                  sourceImage.width > 0, sourceImage.height > 0 else {
+                throw PhotoDecoderError.missingImage
+            }
+            let upright = CIImage(cgImage: sourceImage).oriented(
+                forExifOrientation: Int32(photo.source.orientation)
+            )
+            converted = try decodeCrop(
+                upright,
+                crop: crop,
+                sourceSize: photo.sourceSize,
+                targetSize: targetSize
+            )
+            decoder = "Image I/O + ColorSync floating-point crop decode."
+        }
+
+        let input = try engineInput(from: converted.linearSRGB, settings: settings)
+        let status = try statusString(
+            kind: photo.kind, settings: settings, decoder: decoder
+        )
+        return PreparedPhoto(
+            source: photo.source,
+            sourceSize: photo.sourceSize,
+            original: converted.displayImage,
+            input: input,
+            inputSettings: settings,
+            inputStatus: status
         )
     }
 
@@ -252,38 +338,12 @@ enum PhotoDecoder {
             longEdge: longEdge
         )
 
-        filter.orientation = CGImagePropertyOrientation(rawValue: orientation) ?? .up
-        filter.isDraftModeEnabled = false
+        try configureRAWFilter(filter, orientation: orientation, settings: settings)
         let decodeScale = min(
             1.0,
             Double(target.width) / Double(orientedSize.width)
         )
         filter.scaleFactor = Float(decodeScale)
-
-        // iOS 17 CIRAWFilter scene-linear policy. Zero global/local tone
-        // curves, baseline exposure and EDR; zero user exposure/shadow bias.
-        // Disabling gamut mapping preserves out-of-range scene components for
-        // the later floating-point ColorSync conversion.
-        filter.exposure = 0
-        filter.baselineExposure = 0
-        filter.shadowBias = 0
-        filter.boostAmount = 0
-        filter.boostShadowAmount = 1 // inert when boostAmount is zero
-        filter.localToneMapAmount = 0
-        filter.contrastAmount = 0
-        filter.detailAmount = 0
-        filter.extendedDynamicRangeAmount = 0
-        filter.isGamutMappingEnabled = false
-
-        let whiteBalance = try settings.resolvedWhiteBalance()
-        if !whiteBalance.usesCameraWhiteBalance {
-            // Typed iOS 15+ properties, backed by inputNeutralTemperature and
-            // inputNeutralTint. As-shot deliberately leaves both untouched.
-            if let temperature = whiteBalance.neutralTemperature {
-                filter.neutralTemperature = Float(temperature)
-            }
-            filter.neutralTint = Float(whiteBalance.neutralTint ?? 0)
-        }
         guard let output = filter.outputImage else {
             throw PhotoDecoderError.rawOutputUnavailable
         }
@@ -313,6 +373,70 @@ enum PhotoDecoder {
             inputSettings: settings,
             inputStatus: status
         )
+    }
+
+    /// Crops in the top-left-origin source coordinates of the zoom geometry.
+    /// CIImage uses a bottom-left origin, so the vertical coordinates are
+    /// converted against the oriented extent before the exact-size decode.
+    private static func decodeCrop(
+        _ upright: CIImage,
+        crop: PreviewZoomPixelRect,
+        sourceSize: PreviewSize,
+        targetSize: PreviewSize
+    ) throws -> (displayImage: CGImage, linearSRGB: RGBImage) {
+        let extent = upright.extent
+        guard !extent.isNull, !extent.isInfinite,
+              extent.minX.isFinite, extent.minY.isFinite,
+              extent.width.isFinite, extent.height.isFinite,
+              extent.width > 0, extent.height > 0 else {
+            throw PhotoDecoderError.missingDimensions
+        }
+        let sourceWidth = CGFloat(sourceSize.width)
+        let sourceHeight = CGFloat(sourceSize.height)
+        let cropExtent = CGRect(
+            x: extent.minX + extent.width * CGFloat(crop.x) / sourceWidth,
+            y: extent.maxY - extent.height * CGFloat(crop.maxY) / sourceHeight,
+            width: extent.width * CGFloat(crop.width) / sourceWidth,
+            height: extent.height * CGFloat(crop.height) / sourceHeight
+        )
+        return try CGImagePixels.decode(
+            upright.cropped(to: cropExtent), to: targetSize
+        )
+    }
+
+    /// The shared iOS 17 scene-linear RAW policy for whole previews and detail
+    /// crops. The caller sets `scaleFactor` after choosing its sampling size.
+    private static func configureRAWFilter(
+        _ filter: CIRAWFilter,
+        orientation: UInt32,
+        settings: PhotoInputSettings
+    ) throws {
+        filter.orientation = CGImagePropertyOrientation(rawValue: orientation) ?? .up
+        filter.isDraftModeEnabled = false
+
+        // Zero global/local tone curves, baseline exposure and EDR; zero user
+        // exposure/shadow bias. Disabling gamut mapping preserves out-of-range
+        // scene components for the floating-point ColorSync conversion.
+        filter.exposure = 0
+        filter.baselineExposure = 0
+        filter.shadowBias = 0
+        filter.boostAmount = 0
+        filter.boostShadowAmount = 1 // inert when boostAmount is zero
+        filter.localToneMapAmount = 0
+        filter.contrastAmount = 0
+        filter.detailAmount = 0
+        filter.extendedDynamicRangeAmount = 0
+        filter.isGamutMappingEnabled = false
+
+        let whiteBalance = try settings.resolvedWhiteBalance()
+        if !whiteBalance.usesCameraWhiteBalance {
+            // Typed iOS 15+ properties, backed by inputNeutralTemperature and
+            // inputNeutralTint. As-shot deliberately leaves both untouched.
+            if let temperature = whiteBalance.neutralTemperature {
+                filter.neutralTemperature = Float(temperature)
+            }
+            filter.neutralTint = Float(whiteBalance.neutralTint ?? 0)
+        }
     }
 
     private static func targetSize(
