@@ -88,7 +88,24 @@ final class LightSufferUITests: XCTestCase {
         // TIFF uses the real 16-bit export path. Share writes an app-owned
         // temporary file and must not invoke Photos or its permission prompt.
         require(element("export-format")).tap()
-        require(element("export.format.tiff")).tap()
+        // Menu items are buttons only while the menu is open. Prefer the
+        // stable item identifier, but support Simulator releases that expose
+        // only the item's display name. This matches ExportFormat.tiff.displayName
+        // without adding a package-module dependency to the UI-test target.
+        let tiffDisplayName = "TIFF"
+        let tiffItem = element("export.format.tiff")
+        if tiffItem.waitForExistence(timeout: 5) {
+            tiffItem.tap()
+        } else {
+            require(app.buttons[tiffDisplayName].firstMatch).tap()
+        }
+        let selectedTIFF = app.descendants(matching: .any).matching(
+            NSPredicate(
+                format: "identifier == %@ AND label CONTAINS %@",
+                "export-format", tiffDisplayName
+            )
+        ).firstMatch
+        require(selectedTIFF)
         require(element("export.share")).tap()
 
         let shareSheet = require(activitySheet, timeout: renderTimeout)

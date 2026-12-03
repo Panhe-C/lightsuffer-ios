@@ -62,6 +62,7 @@ struct ContentView: View {
                     }
                     .foregroundStyle(.white)
                     .padding()
+                    .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("empty-state")
                 }
 
@@ -107,6 +108,7 @@ struct ContentView: View {
         }
         .sheet(item: shareSheetBinding) { item in
             ExportShareSheet(fileURL: item.url)
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("export.share.sheet")
         }
         .preferredColorScheme(.dark)
@@ -232,6 +234,7 @@ struct ContentView: View {
                 .accessibilityIdentifier("export.share")
             }
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("export.panel")
     }
 
@@ -321,6 +324,7 @@ struct ContentView: View {
                 .padding(.horizontal, 2)
             }
             .frame(height: 38)
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("film-picker")
             .onChange(of: model.look.film.stock) { _, stock in
                 withAnimation {

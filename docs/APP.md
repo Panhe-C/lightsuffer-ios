@@ -61,6 +61,14 @@ used when its device and shaders initialize, otherwise the existing CPU
 reference is used. A Mallett2019 request always selects the CPU reference.
 No test-only grain sampler or numerical threshold is introduced.
 
+The `empty-state`, `film-picker`, `export.panel` and `export.share.sheet`
+container identifiers use `.accessibilityElement(children: .contain)`, as do the
+parameter sheets, so a container cannot replace its descendants' identifiers in
+the accessibility tree. The TIFF menu step prefers `export.format.tiff`; if a
+Simulator exposes only the opened Menu's buttons, it taps the button labelled
+`TIFF` (`ExportFormat.tiff.displayName`) instead. Both paths must leave the
+`export-format` menu label containing `TIFF` before the test taps **Share**.
+
 For deterministic launches without the Photos picker, the test target supplies
 the launch argument `-UITestImage`.  Only that argument activates the bundled
 `App/Resources/UITestImage.jpg` (160 × 120, 5,221 bytes, embedded sRGB ICC
