@@ -107,9 +107,13 @@ struct ContentView: View {
             adjustmentsSheet
         }
         .sheet(item: shareSheetBinding) { item in
-            ExportShareSheet(fileURL: item.url)
+            ExportShareSheet(
+                fileURL: item.url,
+                onComplete: { model.dismissShare() }
+            )
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("export.share.sheet")
+                .presentationDetents([.medium, .large])
         }
         .preferredColorScheme(.dark)
     }

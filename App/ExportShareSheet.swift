@@ -13,12 +13,20 @@ struct ExportShareItem: Identifiable, Equatable {
 /// metadata, filename and extension. No Photos authorization is involved.
 struct ExportShareSheet: UIViewControllerRepresentable {
     let fileURL: URL
+    let onComplete: () -> Void
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
         let controller = UIActivityViewController(
             activityItems: [fileURL], applicationActivities: nil
         )
         controller.view.accessibilityIdentifier = "export.share.sheet"
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            // UIKit can call this from an arbitrary queue. Clearing the item on
+            // the main queue also dismisses SwiftUI's sheet presentation.
+            DispatchQueue.main.async {
+                onComplete()
+            }
+        }
         return controller
     }
 

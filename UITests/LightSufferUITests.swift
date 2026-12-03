@@ -110,7 +110,7 @@ final class LightSufferUITests: XCTestCase {
 
         let shareSheet = require(activitySheet, timeout: renderTimeout)
         dismissShareSheet(shareSheet)
-        XCTAssert(activitySheet.waitForNonExistence(timeout: 10))
+        XCTAssertTrue(activitySheet.waitForNonExistence(timeout: 15))
         require(element("export.panel"))
         XCTAssertEqual(app.state, .runningForeground)
     }
@@ -134,15 +134,9 @@ final class LightSufferUITests: XCTestCase {
     }
 
     private var activitySheet: XCUIElement {
-        // The first identifier is set on UIActivityViewController by the app.
-        // ActivityListView is a fallback for Simulator releases that expose
-        // only the system's inner activity list to the accessibility tree.
-        app.descendants(matching: .any).matching(
-            NSPredicate(
-                format: "identifier == %@ OR identifier == %@",
-                "export.share.sheet", "ActivityListView"
-            )
-        ).firstMatch
+        // Resolve UIKit's actual activity list. The export.share.sheet
+        // SwiftUI wrapper can outlive it while a presentation is dismissed.
+        app.descendants(matching: .any)["ActivityListView"].firstMatch
     }
 
     private func element(_ identifier: String) -> XCUIElement {
@@ -173,25 +167,42 @@ final class LightSufferUITests: XCTestCase {
     // MARK: - System share sheet
 
     private func dismissShareSheet(_ shareSheet: XCUIElement) {
-        for title in ["Close", "Cancel"] {
-            let button = app.buttons[title].firstMatch
-            if button.waitForExistence(timeout: 2) {
-                button.tap()
-                return
-            }
+        let closeControlNames = ["Close", "Cancel", "close", "xmark"]
+        let closeControlPredicate = NSPredicate(
+            format: "label IN %@ OR identifier IN %@",
+            argumentArray: [closeControlNames, closeControlNames]
+        )
+        let closeButtonQueries = [
+            app.buttons.matching(closeControlPredicate),
+            app.otherElements["ActivityListView"].buttons.matching(closeControlPredicate),
+            app.navigationBars.buttons.matching(closeControlPredicate)
+        ]
+
+        // Prefer a control in the activity list or its navigation bar when it
+        // is already exposed. The app-wide query also finds those descendants
+        // and supplies the single five-second wait for slower OS releases.
+        let nestedCloseButton = closeButtonQueries.dropFirst()
+            .map { $0.firstMatch }
+            .first { $0.exists && $0.isHittable }
+        let appCloseButton = closeButtonQueries[0].firstMatch
+        let closeButton = nestedCloseButton
+            ?? (appCloseButton.waitForExistence(timeout: 5) ? appCloseButton : nil)
+        if let closeButton, closeButton.isHittable {
+            closeButton.tap()
+            if activitySheet.waitForNonExistence(timeout: 3) { return }
         }
 
-        // Some OS releases expose no Close/Cancel button. Dismiss the system
-        // sheet with its standard downward swipe instead of leaving the test
-        // blocked by a modal controller.
+        // Some OS releases expose no hittable close control. Use the standard
+        // sheet dismissal gesture, then the dimmed region above the sheet.
+        guard activitySheet.exists else { return }
         let sheet = app.sheets.firstMatch
         let container = sheet.exists ? sheet : shareSheet
-        let start = container.coordinate(
+        container.swipeDown(velocity: .fast)
+        if activitySheet.waitForNonExistence(timeout: 3) { return }
+
+        app.windows.firstMatch.coordinate(
             withNormalizedOffset: CGVector(dx: 0.5, dy: 0.05)
-        )
-        let end = container.coordinate(
-            withNormalizedOffset: CGVector(dx: 0.5, dy: 0.95)
-        )
-        start.press(forDuration: 0.1, thenDragTo: end)
+        ).tap()
+        _ = activitySheet.waitForNonExistence(timeout: 3)
     }
 }

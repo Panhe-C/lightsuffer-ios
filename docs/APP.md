@@ -69,6 +69,15 @@ Simulator exposes only the opened Menu's buttons, it taps the button labelled
 `TIFF` (`ExportFormat.tiff.displayName`) instead. Both paths must leave the
 `export-format` menu label containing `TIFF` before the test taps **Share**.
 
+The activity controller's completion handler clears `model.shareItem` on the
+main queue, so completing or cancelling an activity also tears down SwiftUI's
+sheet state instead of leaving a stale wrapper. The share sheet offers medium
+and large detents, leaving a dimmed region that can dismiss it. The UI smoke
+test targets UIKit's `ActivityListView` rather than that wrapper and tries, in
+order, a Close/Cancel control, a fast downward swipe and a tap in that dimmed
+region. These presentation and accessibility behaviours remain Apple-only and
+require Simulator CI; no physical-device share-sheet run is claimed here.
+
 For deterministic launches without the Photos picker, the test target supplies
 the launch argument `-UITestImage`.  Only that argument activates the bundled
 `App/Resources/UITestImage.jpg` (160 × 120, 5,221 bytes, embedded sRGB ICC
